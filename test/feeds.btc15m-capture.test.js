@@ -18,6 +18,9 @@ import {
   emptyTouches,
   updateFirstTouch,
   firstTouchRows,
+  captureStaleTables,
+  WATCHDOG_STALE_MS,
+  TAPE_STALE_MS,
 } from '../src/feeds/kalshi-btc15m.js';
 import { parseCoinbaseTicker, velocityFromBuffer } from '../src/feeds/coinbase-ws.js';
 
@@ -208,5 +211,31 @@ describe('bookBucketToStore — store on bucket crossing (P4, 2026-10-10)', () =
     const b = bookBucketToStore(undefined, t);
     expect(b).toBe(Math.floor(t / BOOK_EVERY_MS));
     expect(bookBucketToStore(b, t + 1000)).toBeNull();
+  });
+});
+
+describe('capture staleness watchdog (EDGE_LOOP_V3 U9)', () => {
+  const startedAt = Date.parse('2026-11-28T00:00:00Z');
+  const at = (min) => startedAt + min * 60_000;
+  it('boot grace: nothing is stale in the first 5 minutes', () => {
+    expect(captureStaleTables({ now: at(4), startedAt, bookInsertedAt: null, tapeInsertedAt: null })).toEqual([]);
+  });
+  it('healthy book + tape → no finding', () => {
+    expect(captureStaleTables({ now: at(120), startedAt, bookInsertedAt: at(119.9), tapeInsertedAt: at(119.5) })).toEqual([]);
+  });
+  it('book stalled → only the book is reported (a dead socket also starves the tape)', () => {
+    const out = captureStaleTables({ now: at(120), startedAt, bookInsertedAt: at(120) - WATCHDOG_STALE_MS - 1, tapeInsertedAt: at(60) });
+    expect(out.map((s) => s.table)).toEqual(['fifteen_min_book_5s']);
+  });
+  it('book fresh, tape silent past 30 min → the tape table is reported', () => {
+    const out = captureStaleTables({ now: at(120), startedAt, bookInsertedAt: at(119.9), tapeInsertedAt: at(120) - TAPE_STALE_MS - 1 });
+    expect(out.map((s) => s.table)).toEqual(['fifteen_min_trades_10s']);
+  });
+  it('a quiet tape inside 30 min is not a finding', () => {
+    expect(captureStaleTables({ now: at(120), startedAt, bookInsertedAt: at(119.9), tapeInsertedAt: at(100) })).toEqual([]);
+  });
+  it('never names the retired first-hour tables', () => {
+    const out = captureStaleTables({ now: at(600), startedAt, bookInsertedAt: null, tapeInsertedAt: null });
+    expect(out.map((s) => s.table).join()).not.toMatch(/fifteen_min_trades(_1s)?(,|$)/);
   });
 });

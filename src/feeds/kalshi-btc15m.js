@@ -70,6 +70,9 @@ const MAX_BUFFER_ROWS = 600;
 const ROLL_DELAY_MS = 2_000;
 /** Watchdog: no rows INSERTED for this long → #bot-logs (spec: within 15 min). */
 export const WATCHDOG_STALE_MS = 10 * 60_000;
+/** The tape can go quiet legitimately (a dead window at 4 AM ET); half an hour with no print on
+ *  BOTH live markets while the book keeps flowing is a dropped `trade` subscription, not a market. */
+export const TAPE_STALE_MS = 30 * 60_000;
 const WATCHDOG_BOOT_GRACE_MS = 5 * 60_000;
 
 const MON = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
@@ -318,6 +321,7 @@ const stats = {
   lastInsertedAt: null, // wall clock of the last successful book insert
   lastAt: null, // observed_at of the newest book row inserted
   tradesLastAt: null,
+  tradesInsertedAt: null, // wall clock of the last successful fifteen_min_trades_10s insert
   insertLog: [], // [{ at, book, trades }] for the last-minute counts
   lastFlushError: null,
   droppedRows: 0,
@@ -546,6 +550,7 @@ async function flush() {
     }
     if (trades.length) {
       await insertFifteenMinTrades(trades);
+      stats.tradesInsertedAt = Date.now();
       stats.tradesLastAt = trades.reduce((a, r) => (r.bucket_at > a ? r.bucket_at : a), stats.tradesLastAt ?? '');
     }
     if (lockBuf.length) {
@@ -577,21 +582,45 @@ async function flush() {
 
 // ── watchdog: a healthy socket is not a populated table ───────────────────────
 
+/**
+ * Which capture tables are stale right now. Pure, so the test can pin it.
+ * The KXBTC15M tick capture is TWO live tables since 2026-09-23 (8a83df1):
+ * fifteen_min_book_5s and fifteen_min_trades_10s. The first-hour tables `fifteen_min_trades` and
+ * `fifteen_min_trades_1s` were replaced by them on purpose (1s rows were far too many) and are
+ * never written — watching them would page forever.
+ *   book: no book insert for WATCHDOG_STALE_MS.
+ *   tape: book fresh but no tape insert for TAPE_STALE_MS (a dropped `trade` channel leaves the
+ *         book flowing; a book stall already covers a dead socket or a failing flush).
+ */
+export function captureStaleTables({ now, startedAt, bookInsertedAt, tapeInsertedAt }) {
+  if (now - startedAt < WATCHDOG_BOOT_GRACE_MS) return [];
+  const out = [];
+  const bookAge = now - (bookInsertedAt ?? startedAt);
+  if (bookAge > WATCHDOG_STALE_MS) out.push({ table: 'fifteen_min_book_5s', ageMs: bookAge });
+  const tapeAge = now - (tapeInsertedAt ?? startedAt);
+  if (bookAge <= WATCHDOG_STALE_MS && tapeAge > TAPE_STALE_MS) out.push({ table: 'fifteen_min_trades_10s', ageMs: tapeAge });
+  return out;
+}
+
 async function watchdog() {
-  const now = Date.now();
-  if (now - startedAt < WATCHDOG_BOOT_GRACE_MS) return;
-  const last = stats.lastInsertedAt ?? startedAt;
-  const stale = now - last > WATCHDOG_STALE_MS;
-  if (stale && !stats.alerting) {
-    stats.alerting = true;
+  const stale = captureStaleTables({
+    now: Date.now(),
+    startedAt,
+    bookInsertedAt: stats.lastInsertedAt,
+    tapeInsertedAt: stats.tradesInsertedAt,
+  });
+  const key = stale.map((s) => s.table).join(',');
+  if (key && key !== stats.alerting) {
+    stats.alerting = key;
+    const what = stale.map((s) => `${s.table} (${Math.round(s.ageMs / 60_000)} min)`).join(' · ');
     await postBotLog(
-      `🟥 **KXBTC15M capture stalled** — no book rows inserted into fifteen_min_book_5s for ${Math.round((now - last) / 60_000)} min. ` +
+      `🟥 **KXBTC15M capture stalled** — no rows inserted into ${what}. ` +
         `wsConnected=${stats.wsConnected} · lastFlushError=${stats.lastFlushError?.message ?? 'none'} · ` +
         `check https://pmp-ingestion.fly.dev/health → crypto15m.book1s`,
     ).catch(() => {});
-  } else if (!stale && stats.alerting) {
+  } else if (!key && stats.alerting) {
     stats.alerting = false;
-    await postBotLog('🟩 **KXBTC15M capture recovered** — book rows are inserting again.').catch(() => {});
+    await postBotLog('🟩 **KXBTC15M capture recovered** — book and tape rows are inserting again.').catch(() => {});
   }
 }
 

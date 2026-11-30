@@ -135,7 +135,10 @@ async function main() {
       fit_window_start: knots.window_from.slice(0, 10),
       fit_window_end: knots.window_to.slice(0, 10),
       shadow: !live,
-      active: live,
+      // Always inserted inactive: uq_ecm_one_active_per_method allows one active row per
+      // (commodity, method), so inserting active=true failed every refit after the first
+      // live one (oil, 2026-11-16/23/30). A live fit is swapped in below.
+      active: false,
       notes:
         `Intraday variance clock: 24 ET-hour weights w_h = sigma_h^2 / mean over trading hours, ${source}; ` +
         'closed hours (Sat, Sun < 18:00, 17:00 break) weigh 0. ' +
@@ -146,12 +149,43 @@ async function main() {
     .select('id')
     .single();
   if (error) throw new Error(`write clock: ${error.message}`);
+  if (live) await swapActiveClock(sb, written.id);
   console.log(`\nwrote edge_calibration_maps id=${written.id} (${CLOCK_METHOD}, ${live ? 'ACTIVE' : 'shadow, inactive'})`);
   try {
     await postBotLog(`${line}\nedge_calibration_maps #${written.id}`);
   } catch (err) {
     console.warn(`[bot-logs] post failed: ${err?.message || err}`);
   }
+}
+
+/**
+ * Make row `newId` the one active clock for (COMMODITY, CLOCK_METHOD): the same
+ * deactivate-then-activate order auto-promote-calibration.js uses. If activation
+ * fails, the previous active row(s) are switched back on so the engine is never
+ * left without a governing clock.
+ */
+async function swapActiveClock(sb, newId) {
+  const { data: prev, error: readErr } = await sb
+    .from('edge_calibration_maps')
+    .select('id')
+    .eq('commodity', COMMODITY).eq('method', CLOCK_METHOD).eq('active', true);
+  if (readErr) throw new Error(`read active clock: ${readErr.message}`);
+  const prevIds = (prev || []).map((r) => r.id).filter((id) => id !== newId);
+
+  if (prevIds.length) {
+    const { error: deErr } = await sb.from('edge_calibration_maps')
+      .update({ active: false }).in('id', prevIds);
+    if (deErr) throw new Error(`deactivate clock ${prevIds.join(',')}: ${deErr.message}`);
+  }
+  const { error: upErr } = await sb.from('edge_calibration_maps')
+    .update({ active: true, shadow: false }).eq('id', newId);
+  if (upErr) {
+    if (prevIds.length) {
+      await sb.from('edge_calibration_maps').update({ active: true }).in('id', prevIds);
+    }
+    throw new Error(`activate clock ${newId}: ${upErr.message} (restored ${prevIds.join(',') || 'none'})`);
+  }
+  console.log(`active clock: ${prevIds.join(',') || 'none'} → ${newId}`);
 }
 
 // Only run when invoked directly (the pure helpers above are imported by tests).

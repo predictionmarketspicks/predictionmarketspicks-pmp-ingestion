@@ -180,6 +180,46 @@ For each feed: open the URL in the logged-in Chrome, read the rendered table (`g
 
   Two gotchas: **`last_week` is FTN's LAST YEAR column** and renders `x` for every team in week 1 → omit `last_year_rank`, never write `0` (the null-density gate deliberately does not list it as required). And the **logged-out tell** is the header carrying `Log In` / `Sign Up` with the grade cells empty (§2.1) — cheap to assert before reading.
 
+- **Recipe C — free-agency (added 2026-12-02, verified that day: 396 rows, 16 pages, `ext_free_agents` 2026 upserted).** ⛔ **Runs from Claude Code on the Mac only.** The weekly cloud routine can't write a file this size (~440 KB; the 2026-12-02 cloud retry failed to write the staging file, and `javascript_tool`'s ~1,000–1,400-char return cap rules out chunking it back through the tool), so free-agency is captured by building the JSON in the page, downloading it to `~/Downloads`, and moving it into staging. That one download (`free-agency-2026.json`, generated in-page from the scraped rows) is the only file this recipe saves.
+
+  1. Open `https://www.pff.com/nfl/free-agency?season={FA_SEASON}` in the logged-in rotodollars Chrome (§2.1 login check: no Sign In / Join Today / Unlock, WAR + grade cells carry numbers).
+  2. Install the parser. The `__LABELS` guard is the fix: a blank 2025/2026 team cell used to pick up the NEXT label as its value (`team_from: "PROJECTED CONTRACT"`); now it is `null`. NBSPs are normalized to spaces.
+
+     ```js
+     window.__LABELS=new Set(['POSITION','AGE','STATUS','2025 TEAM','2026 TEAM','PROJECTED CONTRACT','2026 CONTRACT','PFF Rank']);
+     window.__parseFA=()=>[...document.querySelectorAll('.g-card.g-card--border-gray')].filter(c=>c.querySelector('.m-ranking-header')).map(c=>{
+      const L=c.innerText.replace(/ /g,' ').split('\n').map(s=>s.trim());
+      const after=k=>{const i=L.indexOf(k);if(i<0)return null;const v=L[i+1];return(!v||__LABELS.has(v))?null:v};
+      const r={name:c.querySelector('.m-ranking-header__title').innerText.replace(/ /g,' ').trim(),position:after('POSITION'),age:parseFloat(after('AGE'))||null,status:after('STATUS'),team_from:after('2025 TEAM'),team_to:after('2026 TEAM')};
+      const pc=L.indexOf('PROJECTED CONTRACT'),cc=L.indexOf('2026 CONTRACT');
+      const parse=(a,b)=>{const m1=(a||'').match(/(\d+)\s*yrs?\s*—\s*(\S+)\s*avg/),m2=(b||'').match(/(\S+)\s*guaranteed,\s*(\S+)\s*total/);return{yrs:m1?+m1[1]:null,avg:m1?m1[2]:null,g:m2?m2[1]:null,t:m2?m2[2]:null}};
+      const p=pc>=0?parse(L[pc+1],L[pc+2]):{},k=cc>=0?parse(L[cc+1],L[cc+2]):{};
+      r.contract_avg_yr=k.avg||null;r.contract_guaranteed=k.g||null;r.contract_total=k.t||null;r.contract_proj_avg_yr=p.avg||null;
+      const hist=[],lines=c.innerText.replace(/ /g,' ').split('\n');
+      for(let i=0;i<lines.length;i++){const m=lines[i].match(/^(20\d\d)\t(\d*)\t?$/);if(m){const g=lines[i+1],pr=lines[i+2],w=lines[i+4],wr=lines[i+5];hist.push({year:+m[1],snaps:m[2]?+m[2]:null,grade:isNaN(parseFloat(g))?null:parseFloat(g),position_rank:(pr&&pr.includes('/'))?pr.trim():null,war:isNaN(parseFloat(w))?null:parseFloat(w),war_rank:(wr&&wr.startsWith('#'))?wr.trim():null})}}
+      r.war=hist[0]?hist[0].war:null;r.war_rank=hist[0]?hist[0].war_rank:null;r.history=hist;
+      const rk=L.indexOf('PFF Rank');r.extra={pff_rank:rk>=0?+L[rk+1]:null,contract_years:k.yrs??null,contract_proj_years:p.yrs??null,contract_proj_guaranteed:p.g||null,contract_proj_total:p.t||null};
+      return r});
+     'ok'
+     ```
+  3. Page through all pages. A `javascript_tool` call over ~45 s times out, so start the loop un-awaited and poll `window.__done` (two polls of ~40 s + ~15 s were enough on 2026-12-02):
+
+     ```js
+     window.__fa=[];window.__done=false;(async()=>{const s=ms=>new Promise(r=>setTimeout(r,ms));
+     for(let pg=1;pg<=16;pg++){const t=[...document.querySelectorAll('button.kyber-filter-dropdown__toggle')].find(b=>/^PAGE/.test(b.innerText.trim()));const dd=t.closest('.kyber-filter-dropdown');t.click();await s(400);
+     const o=[...dd.querySelectorAll('.kyber-dropdown-option')].find(o=>o.innerText.trim()===String(pg));if(!o){t.click();continue}o.click();await s(2500);window.__fa.push(...__parseFA())}window.__done=true})();'started'
+     ```
+  4. Check before saving: ~396 rows, unique by `name|position`, unique `extra.pff_rank`, every row has a `position` and a non-empty `history`, and **zero** rows whose `team_from`/`team_to` is a label (`__LABELS.has(...)`). Spot-check a known blank-team row (2026-12-02: Kyler Murray → `team_from: null`, `team_to: "MIN"`).
+  5. Save + stage:
+
+     ```js
+     const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify({season:2026,rows:__fa},null,2)],{type:'application/json'}));a.download='free-agency-2026.json';a.click();
+     ```
+     ```bash
+     mv ~/Downloads/free-agency-2026.json data/ext-staging/free-agency.json
+     ```
+     Then §5 as usual (no `--season`; the file carries it): `--dry` (expect ~396) → `--source=manual` → verify `select count(*), max(ingested_at) from ext_free_agents where season=2026` shows today. The upsert never deletes: players who left the board keep their older row (2026-12-02: 490 rows for season 2026, 396 refreshed).
+
 - **Operator note — `javascript_tool` truncates its return at roughly 1,000–1,400 characters.** A 32×27 JSON blob loses its tail silently. Emit large extractions as pipe-delimited chunks of ~8 rows per call, or the last teams never reach the staging file and the null-density gate is what tells you.
 
 **Frozen-season rule (added 2026-08-03).** Once a season is complete, `grades-team` / `grades-player` / `dvoa-team` for that season are **final and will not change** (PFF re-grades move ≤0.1 and are not worth a re-capture). If the target rows already exist for `{SEASON}`/`{WEEK}`, the offseason monthly run has nothing to do for those three — verify presence and say so. Don't burn a capture re-deriving identical data. `power-ranks` and `free-agency` DO move in the offseason; those are the ones worth refreshing.

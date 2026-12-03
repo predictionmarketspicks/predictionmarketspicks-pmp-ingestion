@@ -109,6 +109,30 @@ export function topOfBook(body) {
   };
 }
 
+/** Venue snapshot time of a `/book` body (ms), or null. transactTime carries ns digits; Date.parse needs ≤ ms. */
+export function bookTransactMs(body) {
+  const t = body?.marketData?.transactTime;
+  if (typeof t !== 'string') return null;
+  const ms = Date.parse(t.replace(/(\.\d{3})\d+/, '$1'));
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/** fetched − venue snapshot, ms (≥ 0); null when the venue time is unknown. */
+export function bookAgeMs(fetchedMs, transactMs) {
+  if (transactMs == null || !Number.isFinite(fetchedMs)) return null;
+  return Math.max(0, Math.round(fetchedMs - transactMs));
+}
+
+/**
+ * Cache-buster for reads that must be fresh. The gateway sits behind a CDN with cache-control max-age=30:
+ * a plain GET of /book returned a book 11–30 s old (cf-cache-status HIT), which is what made the P5 paper
+ * ledger buy winners before the price moved (BTC5M_FAIR_VALUE_LANE_2026-12-03 U1). A unique query string
+ * misses the cache: measured 0.0–0.2 s old on 2026-12-03.
+ */
+export function freshPath(path, nowMs = Date.now()) {
+  return `${path}${path.includes('?') ? '&' : '?'}_=${nowMs}`;
+}
+
 /** Event market's own bestBid/bestAsk (the Yes side; the book stand-in while /book 404s). */
 export function topFromEventMarket(m) {
   if (!m) return null;
@@ -215,7 +239,8 @@ async function getJson(path, timeoutMs = 4_000) {
     const res = await fetch(`${BASE}${path}`, { headers: UA, signal: ctrl.signal });
     if (res.status === 404) return { status: 404, body: null };
     if (!res.ok) return { status: res.status, body: null };
-    return { status: 200, body: await res.json() };
+    const body = await res.json();
+    return { status: 200, body, receivedMs: Date.now() };
   } catch {
     return { status: 0, body: null };
   } finally {
@@ -273,14 +298,17 @@ async function sampleOne(coin, horizon, boundaryMs) {
     if (!eventMarket?.slug) return;
     w.marketSlug = eventMarket.slug;
   }
-  const book = await getJson(`/v1/markets/${encodeURIComponent(w.marketSlug)}/book`);
+  const book = await getJson(freshPath(`/v1/markets/${encodeURIComponent(w.marketSlug)}/book`));
   let top = book.status === 200 ? topOfBook(book.body) : null;
+  let src = top ? 'book' : null;
+  let fetchedMs = top ? book.receivedMs : null;
+  let ageMs = top ? bookAgeMs(book.receivedMs, bookTransactMs(book.body)) : null;
   if (!top && book.status === 404) {
-    if (!eventMarket) {
-      const ev = await getJson(`/v1/events/slug/${eventSlug(coin, horizon, startMs)}`);
-      eventMarket = ev.body?.event?.markets?.[0] ?? null;
-    }
+    // Always re-read the event fresh here: the copy fetched for the slug may be from the CDN cache.
+    const ev = await getJson(freshPath(`/v1/events/slug/${eventSlug(coin, horizon, startMs)}`));
+    eventMarket = ev.body?.event?.markets?.[0] ?? eventMarket;
     top = topFromEventMarket(eventMarket);
+    if (top) { src = 'event'; fetchedMs = ev.receivedMs ?? null; ageMs = null; }
   }
   if (!top) return;
   const row = {
@@ -291,6 +319,9 @@ async function sampleOne(coin, horizon, boundaryMs) {
     tau_ms: tauMs,
     ...top,
     ...spotColumns(coin, getCoinSpot(coin, boundaryMs)),
+    fetched_at: fetchedMs != null ? new Date(fetchedMs).toISOString() : null,
+    book_age_ms: ageMs,
+    book_src: src,
   };
   w.samples.push({ tau_ms: tauMs, up_bid: top.up_bid, up_ask: top.up_ask });
   buffer.push(row);

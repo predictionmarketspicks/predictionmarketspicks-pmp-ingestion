@@ -2,7 +2,7 @@
 // prediction-marketspicks/handoffs/FINAL_MINUTE_LANE_AND_5MIN_HUB_2026-10-27.md §4.6
 
 import { describe, it, expect } from 'vitest';
-import { eventSlug, windowStart, shouldSample, topOfBook, topFromEventMarket, midCents, windowPrices, resolvedResult, ledgerRow, spotColumns } from '../src/feeds/polymarket-us-updown.js';
+import { eventSlug, windowStart, shouldSample, topOfBook, topFromEventMarket, bookTransactMs, bookAgeMs, freshPath, midCents, windowPrices, resolvedResult, ledgerRow, spotColumns } from '../src/feeds/polymarket-us-updown.js';
 
 const T = Date.parse('2026-10-27T12:30:00Z');
 
@@ -151,5 +151,23 @@ describe('coinbase per-product quotes (bucket-loop §5)', async () => {
     expect(Object.values(ALT_PRODUCTS)).toEqual(['ETH-USD', 'SOL-USD', 'XRP-USD']);
     expect(getCoinSpot('doge')).toBeNull();
     expect(getCoinSpot('sol')).toBeNull(); // nothing received in a test process
+  });
+});
+
+describe('book freshness (BTC5M_FAIR_VALUE_LANE U1 fix)', () => {
+  it('parses the venue transactTime with nanosecond digits', () => {
+    expect(bookTransactMs({ marketData: { transactTime: '2026-12-03T16:58:25.370186787Z' } })).toBe(Date.parse('2026-12-03T16:58:25.370Z'));
+    expect(bookTransactMs({ marketData: {} })).toBeNull();
+    expect(bookTransactMs(null)).toBeNull();
+  });
+  it('book age is fetched minus venue time, floored at 0, null when unknown', () => {
+    const t = Date.parse('2026-12-03T16:58:25.370Z');
+    expect(bookAgeMs(t + 23_460, t)).toBe(23_460);
+    expect(bookAgeMs(t - 30, t)).toBe(0);
+    expect(bookAgeMs(t, null)).toBeNull();
+  });
+  it('freshPath adds a unique cache-busting query', () => {
+    expect(freshPath('/v1/markets/x/book', 123)).toBe('/v1/markets/x/book?_=123');
+    expect(freshPath('/v1/a?b=1', 5)).toBe('/v1/a?b=1&_=5');
   });
 });

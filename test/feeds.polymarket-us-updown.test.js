@@ -2,7 +2,7 @@
 // prediction-marketspicks/handoffs/FINAL_MINUTE_LANE_AND_5MIN_HUB_2026-10-27.md §4.6
 
 import { describe, it, expect } from 'vitest';
-import { eventSlug, windowStart, shouldSample, topOfBook, topFromEventMarket, bookTransactMs, bookAgeMs, freshPath, midCents, windowPrices, resolvedResult, ledgerRow, spotColumns } from '../src/feeds/polymarket-us-updown.js';
+import { eventSlug, windowStart, shouldSample, topOfBook, topFromEventMarket, bookTransactMs, bookAgeMs, freshPath, midCents, windowPrices, resolvedResult, ledgerRow, spotColumns, sweepCoins, SWEEP_METALS, COINS } from '../src/feeds/polymarket-us-updown.js';
 
 const T = Date.parse('2026-10-27T12:30:00Z');
 
@@ -169,5 +169,28 @@ describe('book freshness (BTC5M_FAIR_VALUE_LANE U1 fix)', () => {
   it('freshPath adds a unique cache-busting query', () => {
     expect(freshPath('/v1/markets/x/book', 123)).toBe('/v1/markets/x/book?_=123');
     expect(freshPath('/v1/a?b=1', 5)).toBe('/v1/a?b=1&_=5');
+  });
+});
+
+describe('U4b: Polymarket US 15-minute metals in the sweep', () => {
+  it('sweeps gold, silver and WTI at 15m only, beside the four coins', () => {
+    expect(SWEEP_METALS).toEqual(['gold', 'silver', 'wti']);
+    expect(sweepCoins('15m')).toEqual([...COINS, 'gold', 'silver', 'wti']);
+    expect(sweepCoins('5m')).toEqual(COINS);
+  });
+  it('builds the gateway slug the metals use', () => {
+    const s = Date.UTC(2026, 11, 4, 19, 45);
+    expect(eventSlug('silver', '15m', s)).toBe('silver-updown-15m-2026-12-04-1945z');
+    expect(eventSlug('wti', '15m', s)).toBe('wti-updown-15m-2026-12-04-1945z');
+  });
+  it('writes a closed metal window as a backfill row with no prices sampled', () => {
+    const body = { event: { slug: 'gold-updown-15m-2026-12-04-1945z', closed: true, markets: [{ slug: 'cpausp-x', closed: true, outcomePrices: ['1', '0'], outcomes: ['Up', 'Down'], marketSides: [{ long: true, description: 'Up' }],
+      assetPriceTerms: { horizon: '15m', windowStart: '2026-12-04T19:45:00Z', windowEnd: '2026-12-04T20:00:00Z', priceToBeat: { value: '3780.1' }, settlementPrice: { value: '3784.6' } } }] } };
+    const row = ledgerRow(body, 'gold', '15m', []);
+    expect(row).not.toBeNull();
+    expect(row.coin).toBe('gold');
+    expect(row.result).toBe('up');
+    expect(row.source).toBe('backfill');
+    expect(row.up_final_c).toBeNull();
   });
 });

@@ -43,6 +43,17 @@ const UA = { 'User-Agent': 'PredictionMarketsPicks/1.0', Accept: 'application/js
 const ENABLED = process.env.POLY_US_UPDOWN_ENABLED !== '0';
 
 export const COINS = ['btc', 'eth', 'sol', 'xrp'];
+/**
+ * Polymarket US 15-minute metals (FIVE_FIFTEEN_MIN_TOOLS_DEEP_DIVE_2026-12-04 U4b): recorded by the hourly
+ * sweep ONLY — closed windows into the ledger for the site's tape and base rates. No live sampling, no spot
+ * (metals spot never renders on our pages; price_to_beat/settlement_price stay server-side). Slugs
+ * `gold|silver|wti-updown-15m-…z` confirmed on the gateway 2026-12-04. Weekend/closed windows 404 → skipped.
+ */
+export const SWEEP_METALS = ['gold', 'silver', 'wti'];
+/** Coins the sweep records per horizon: the four coins everywhere, plus the metals at 15m. */
+export function sweepCoins(horizon) {
+  return horizon === '15m' ? [...COINS, ...SWEEP_METALS] : COINS;
+}
 export const HORIZONS = ['5m', '15m'];
 export const HORIZON_MS = { '5m': 300_000, '15m': 900_000 };
 /** 15m windows are captured in their last 5 minutes (when a 5m window closes with them) — except BTC's, whole. */
@@ -377,7 +388,7 @@ export async function sweepMissing({ hours = 6, nowMs = Date.now() } = {}) {
     .select('coin, horizon, window_start')
     .gte('window_start', since)
     .order('window_start', { ascending: true })
-    .limit(1000); // 6 h × (12 + 4) × 4 coins = 384 rows max — inside one page
+    .limit(1000); // 6 h × ((12 + 4) × 4 coins + 4 × 3 metals) = 456 rows max — inside one page
   if (error) {
     noteError('sweep read', error);
     return 0;
@@ -387,7 +398,7 @@ export async function sweepMissing({ hours = 6, nowMs = Date.now() } = {}) {
   for (const horizon of HORIZONS) {
     const len = HORIZON_MS[horizon];
     const newest = windowStart(nowMs, horizon) - 2 * len; // closed ≥ one window ago
-    for (const coin of COINS) {
+    for (const coin of sweepCoins(horizon)) {
       for (let s = newest; s >= nowMs - hours * 3_600_000; s -= len) {
         const key = `${coin}|${horizon}|${s}`;
         if (have.has(key) || pendingRolls.has(key)) continue;

@@ -34,7 +34,7 @@ export const FEED = 'fifteen_min_board_engine';
 
 /**
  * Every NON-DORMANT ticker in the site's lib/fifteen-min/series.ts — that file is the
- * source of truth (20 `live` + 6 `pre-launch` as of 2026-10-07). A series missing here
+ * source of truth (30 non-dormant as of 2026-12-05; 26 until the site's 12-04 list fix). A series missing here
  * is not an outage: the site reads it live from Kalshi, and the site's
  * scripts/check-fifteen-min-engine-feed.mjs fails the daily MCP check until it is added.
  */
@@ -45,6 +45,8 @@ export const FIFTEEN_MIN_BOARD_SERIES = Object.freeze([
   'KXCRYPTOLEAD15M',
   'KXNATGAS15M', 'KXCOPPER15M', 'KXPLATINUM15M', 'KXPALLADIUM15M',
   'KXEURUSD15M', 'KXGBPUSD15M', 'KXUSDJPY15M',
+  // live since 2026-12-04 (site b21a7de18 — Brent + three FX pairs)
+  'KXBRENT15M', 'KXAUDUSD15M', 'KXUSDCAD15M', 'KXUSDMXN15M',
   // pre-launch
   'KXINX15M', 'KXNDQ15M', 'KX2YRRATE15M', 'KX5YRRATE15M', 'KX10YRRATE15M', 'KX30YRRATE15M',
 ]);

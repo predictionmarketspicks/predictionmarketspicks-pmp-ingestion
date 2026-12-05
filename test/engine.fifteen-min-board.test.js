@@ -147,9 +147,9 @@ describe('series list', () => {
     for (const t of DORMANT) expect(FIFTEEN_MIN_BOARD_SERIES).not.toContain(t);
   });
 
-  it('is the 26 non-dormant series, no duplicates', () => {
-    expect(FIFTEEN_MIN_BOARD_SERIES).toHaveLength(26);
-    expect(new Set(FIFTEEN_MIN_BOARD_SERIES).size).toBe(26);
+  it('is the 30 non-dormant series, no duplicates', () => {
+    expect(FIFTEEN_MIN_BOARD_SERIES).toHaveLength(30);
+    expect(new Set(FIFTEEN_MIN_BOARD_SERIES).size).toBe(30);
   });
 });
 
@@ -165,11 +165,11 @@ describe('one pass', () => {
       sleep: noSleep,
     });
     expect(r.written).toBe(true);
-    expect(r.attempted).toBe(26);
+    expect(r.attempted).toBe(30);
     expect(writes).toHaveLength(1);
     expect(writes[0].slug).toBe(SLUG);
     expect(writes[0].variants).toEqual(['hero']);
-    expect(Object.keys(writes[0].env.data.series)).toHaveLength(26);
+    expect(Object.keys(writes[0].env.data.series)).toHaveLength(30);
     expect(JSON.stringify(writes[0].env)).not.toMatch(/expiration_value|settlement_value|"result"/);
   });
 

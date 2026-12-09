@@ -159,18 +159,21 @@ describe('(c) one event, one session', () => {
     }
   });
 
-  it('the bitcoin config ships switched off', async () => {
+  it('the bitcoin config is switched on (B4, 2026-12-09) and every other commodity has no after-hours read', async () => {
     const { COMMODITIES } = await import('../src/engine/commodities.js');
-    expect(COMMODITIES.bitcoin.afterHours.enabled).toBe(false);
+    expect(COMMODITIES.bitcoin.afterHours.enabled).toBe(true);
+    for (const c of ['gold', 'silver', 'oil']) expect(COMMODITIES[c].afterHours).toBeUndefined();
   });
 });
 
 describe('(d) only bitcoin with the flag on wakes off-hours', () => {
   it('gold, silver and oil stay dormant off-hours; bitcoin too while the flag is off', async () => {
     const { COMMODITIES, afterHoursWakeMs } = await import('../src/engine/commodities.js');
-    for (const c of ['gold', 'silver', 'oil', 'bitcoin']) {
+    for (const c of ['gold', 'silver', 'oil']) {
       expect(afterHoursWakeMs(COMMODITIES[c], { inBurst: false, marketOpen: false }), c).toBeNull();
     }
+    const off = { ...COMMODITIES.bitcoin, afterHours: { ...COMMODITIES.bitcoin.afterHours, enabled: false } };
+    expect(afterHoursWakeMs(off, { inBurst: false, marketOpen: false }), 'bitcoin, flag off').toBeNull();
     const on = { ...COMMODITIES.bitcoin, afterHours: { ...COMMODITIES.bitcoin.afterHours, enabled: true } };
     expect(afterHoursWakeMs(on, { inBurst: false, marketOpen: false })).toBe(60_000);
     expect(afterHoursWakeMs(on, { inBurst: false, marketOpen: true })).toBeNull();

@@ -649,9 +649,10 @@ export const COMMODITIES = {
     eventFilter: (ev) => bitcoinEventFilter(ev, { afterHoursEnabled: COMMODITIES.bitcoin.afterHours.enabled === true }),
     // After hours (site handoff OIL_EIA_LANE_AND_BITCOIN_AFTER_HOURS_2026-12-09 B1): a price-action read on every
     // other hourly settle — evenings, nights, weekends, market holidays, half-day afternoons. No options input
-    // (σ = α·15-min realized + (1−α)·20-day realized), WATCH only, graded on its own track. SHIPS SWITCHED OFF:
-    // B4 flips `enabled` (Benny's stop). While false the daytime engine is byte-for-byte unchanged.
-    afterHours: { enabled: false, snapshotIntervalMs: 60_000, intradayMinIntervalMs: 15 * 60_000 },
+    // (σ = α·15-min realized + (1−α)·20-day realized), WATCH only, graded on its own track. Shipped off in B1;
+    // ON since B4 (Benny's go, 2026-12-09) — dark: rows are written, nothing public reads them until B5.
+    // Kill switch: set false and redeploy; the daytime engine is byte-for-byte unchanged either way.
+    afterHours: { enabled: true, snapshotIntervalMs: 60_000, intradayMinIntervalMs: 15 * 60_000 },
   },
   spx: {
     commodity: 'spx',

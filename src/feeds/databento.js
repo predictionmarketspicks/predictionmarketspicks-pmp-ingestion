@@ -28,7 +28,7 @@
 // as the bridge — a Phase 2 enhancement is to swap for a Databento
 // stocks subscription so prev-close becomes real-time too.
 
-import { setFeedStatus, recordTick } from '../observability/health.js';
+import { setFeedStatus, recordTick, setSidecarTickCounts } from '../observability/health.js';
 import { impliedVol, bsDelta, yearFraction } from '../engine/options.js';
 import {
   RISK_FREE_RATE,
@@ -334,8 +334,26 @@ function schedule(underlying) {
 
 // --- Public API (mirrors massive.js) -----------------------------------
 
+// B7 (site handoff OIL_EIA_LANE_AND_BITCOIN_AFTER_HOURS_2026-12-09): the sidecar counts quote/trade records per
+// underlying per 15-minute ET bucket; carry them onto the engine's /health so GLD's 7:30 AM and IBIT's off-hours
+// silence can be read for five trading days. Measurement only — nothing prices off it. One timer for all pollers.
+const SIDECAR_TICKS_EVERY_MS = 5 * 60_000;
+let sidecarTicksTimer = null;
+async function pollSidecarTicks() {
+  try {
+    const res = await fetch(`${SIDECAR_BASE}/health`, { signal: AbortSignal.timeout(5_000) });
+    if (res.ok) setSidecarTickCounts((await res.json())?.tick_counts_et ?? null);
+  } catch {
+    // The chain poller already surfaces a dead sidecar; this is observability only.
+  }
+}
+
 export function startDatabentoPoller(underlying /* , expirationDateRef */) {
   stopRequested = false;
+  if (!sidecarTicksTimer) {
+    pollSidecarTicks();
+    sidecarTicksTimer = setInterval(pollSidecarTicks, SIDECAR_TICKS_EVERY_MS);
+  }
   pollOnce(underlying).then(() => schedule(underlying));
   console.log(`[databento] started poller for ${underlying} (sidecar ${SIDECAR_BASE})`);
 }
@@ -350,6 +368,10 @@ export function stopDatabentoPoller(underlying) {
 
 export function stopAllDatabentoPollers() {
   stopRequested = true;
+  if (sidecarTicksTimer) {
+    clearInterval(sidecarTicksTimer);
+    sidecarTicksTimer = null;
+  }
   for (const [u, t] of timers) {
     clearTimeout(t);
     timers.delete(u);

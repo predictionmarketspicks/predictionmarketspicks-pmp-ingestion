@@ -214,6 +214,12 @@ export async function recordGuardOk(commodity) {
   }
 }
 
+// B7: the Databento sidecar's per-underlying tick counts by 15-minute ET bucket (src/feeds/databento.js polls them).
+let sidecarTickCounts = null;
+export function setSidecarTickCounts(v) {
+  sidecarTickCounts = v;
+}
+
 export function snapshot() {
   const now = Date.now();
   const feedSnap = {};
@@ -237,5 +243,7 @@ export function snapshot() {
     engine_env: process.env.ENGINE_ENV || 'dev',
     writer_tag: process.env.WRITER_TAG || 'delayed_test',
     feeds: feedSnap,
+    // Measurement only (B7) — outside `feeds`, so the feed list and liveness are unchanged.
+    databento_tick_counts_et: sidecarTickCounts,
   };
 }

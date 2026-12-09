@@ -155,6 +155,37 @@ _strike_bounds: dict[str, tuple[float, float]] = {}
 # delivers so we can see when (e.g.) Cmbp1Msg gets renamed by an SDK
 # upgrade or when we're getting unexpected message types.
 _type_counts: Counter = Counter()
+
+# B7 (site handoff OIL_EIA_LANE_AND_BITCOIN_AFTER_HOURS_2026-12-09): quote + trade records per underlying per
+# 15-minute ET bucket, kept 8 ET days, exposed on /health as `tick_counts_et`. Measurement only — does the feed
+# already deliver GLD's 7:30–9:25 AM ET extended option session (and does IBIT stay silent outside 9:30–4:00)?
+# Counted in the worker, after decimation: presence per bucket is the question, not raw volume.
+try:
+    from zoneinfo import ZoneInfo
+    _ET = ZoneInfo("America/New_York")
+except Exception:  # pragma: no cover - zoneinfo is stdlib on 3.9+
+    _ET = None
+_tick_counts_et: dict[str, dict[str, dict[str, list[int]]]] = {}
+_TICK_DAYS_KEPT = 8
+
+
+def _count_tick(instrument_id: int, kind: int) -> None:
+    """kind 0 = quote, 1 = trade. Caller holds _lock."""
+    if _ET is None:
+        return
+    underlying = (_instruments.get(instrument_id, {}).get("underlying") or "").upper().split(".", 1)[0]
+    if not underlying:
+        return
+    from datetime import datetime
+    now = datetime.now(_ET)
+    day = now.strftime("%Y-%m-%d")
+    bucket = f"{now.hour:02d}:{(now.minute // 15) * 15:02d}"
+    per_day = _tick_counts_et.setdefault(day, {})
+    cell = per_day.setdefault(underlying, {}).setdefault(bucket, [0, 0])
+    cell[kind] += 1
+    if len(_tick_counts_et) > _TICK_DAYS_KEPT:
+        for old in sorted(_tick_counts_et)[: len(_tick_counts_et) - _TICK_DAYS_KEPT]:
+            _tick_counts_et.pop(old, None)
 # One-shot guard: log the first SymbolMappingMsg's full shape so we can
 # pin down which attribute carries the raw OPRA symbol.
 _logged_symmap_shape: bool = False
@@ -388,6 +419,7 @@ def _process_record(record: Any) -> None:
             slot["ask_size"] = int(ask_sz)
         slot["ts_ns"] = record.ts_event
         _counters["quotes"] += 1
+        _count_tick(record.instrument_id, 0)
         _counters["last_tick_at_ns"] = time.time_ns()
         return
 
@@ -401,6 +433,7 @@ def _process_record(record: Any) -> None:
         history = _trade_history[record.instrument_id]
         history.append((ts_ns, size, price if price > 0 else None))
         _counters["trades"] += 1
+        _count_tick(record.instrument_id, 1)
         _counters["last_tick_at_ns"] = time.time_ns()
         return
 
@@ -669,6 +702,9 @@ class Handler(BaseHTTPRequestHandler):
                     "max_expiry_days": MAX_EXPIRY_DAYS,
                     "strike_bounds": {k: list(v) for k, v in _strike_bounds.items()},
                     "last_error": _counters["last_error"],
+                    # B7: {et_date: {underlying: {"HH:MM" 15-min bucket: [quotes, trades]}}}, last 8 ET days.
+                    # Copied under the lock: the payload is serialized after it is released.
+                    "tick_counts_et": json.loads(json.dumps(_tick_counts_et)),
                     "now": _now_iso(),
                 }
             self._send_json(200, payload)

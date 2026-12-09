@@ -20,6 +20,7 @@ import { WTI_PROXY_SYMBOL } from './feeds/wti-proxy.js';
 import { startBrtiSpot, stopBrtiSpot, BRTI_SOURCE_TAG } from './feeds/brti-spot.js';
 import { startCoinbaseWs } from './feeds/coinbase-ws.js';
 import { startKalshiBtc15m, getBook1sHealth } from './feeds/kalshi-btc15m.js';
+import { startWtiReleaseRecorder } from './feeds/kalshi-wti15m-release.js';
 import { startPolymarketUsUpdown, getPolymarketUsUpdownHealth } from './feeds/polymarket-us-updown.js';
 import { startPolymarketUsHorizonDetector } from './feeds/polymarket-us-horizon-detector.js';
 import { startCfBenchmarks, stopCfBenchmarks, isCfArmed, cfHealth, CF_SOURCE_TAG } from './feeds/cfbenchmarks.js';
@@ -972,6 +973,9 @@ async function bootstrapAll() {
   // nothing prices off it. Neither is a required feed, so neither can 503 /health.
   startCoinbaseWs();
   startKalshiBtc15m();
+  // KXWTI15M book around EIA petroleum releases (site handoff OIL_EIA_LANE_AND_BITCOIN_AFTER_HOURS A3): its own
+  // socket, connected only for the release-hour windows. Not a required feed. WTI_RELEASE_RECORDER=0 to switch off.
+  startWtiReleaseRecorder();
   // Polymarket US 5m/15m Up/Down book + the permanent 5m ledger (the site's 5-Minute Board).
   // Not a required feed. POLY_US_UPDOWN_ENABLED=0 to switch off.
   startPolymarketUsUpdown();

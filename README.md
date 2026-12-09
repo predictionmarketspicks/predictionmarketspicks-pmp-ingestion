@@ -155,3 +155,14 @@ The `delayed_test` writer-tag branch is kept in `src/index.js` for any future br
 
 - **Options quality filters** (`src/feeds/massive.js`): drop strikes with bid ≤ 0, 24h volume < 50, spread/mid > 25%, or open interest < 100. Strikes that pass with volume ≤ 150 are tagged `speculative`; the smile builder propagates the tag to the resulting `commodity_edge_signals` row, capping confidence at `low` regardless of edge magnitude. Kills the "options imply 0%" phantom rows in the silver-edge widget.
 - **Macro market snapshots** (`src/engine/macro.js` + `src/feeds/kalshi-macro.js`): every 5 min in market hours, 15 min off-hours, the engine pulls the 22-series Kalshi watchlist (shared with `feeds/movers.js`) and writes per-market rows to `macro_market_snapshots` (UNIQUE on `(ticker, snapshot_at)`, 30-day TTL via pg_cron jobid 78). Append-only — readers query latest via `(ticker, snapshot_at DESC)` index. Site-side migration off direct Kalshi REST is Session 3.
+
+## KXWTI15M release-hour book recorder (2026-12-09)
+
+`src/feeds/kalshi-wti15m-release.js` — site handoff `OIL_EIA_LANE_AND_BITCOIN_AFTER_HOURS_2026-12-09.md` A3.
+On an EIA petroleum release day (times from the site's `release_calendar`), the KXWTI15M windows opening R−15 … R+45,
+and the same clock on that week's other weekdays as controls (`is_control`). Its own Kalshi WebSocket
+(`orderbook_delta`), connected only for those windows — never a REST poll. Sampled once a second for a window's first
+60 s, every 5 s after, into `wti15m_release_book` (private, 180-day retention). The site grades the private paper
+lanes from it (`grade_wti15m_release_lanes()`, cron `wti15m-release-lanes`). Not a required feed and not on
+`/health`'s feed list — it logs (`[wti15m-release]`). Off switch: `WTI_RELEASE_RECORDER=0`.
+Verify after a release: `select count(distinct event_ticker), count(*) from wti15m_release_book where observed_at::date = current_date and not is_control`.

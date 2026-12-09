@@ -52,11 +52,12 @@ const timers = new Map(); // underlying → setTimeout id
 // by the ET calendar date (YYYY-MM-DD). Verified against the NYSE Group
 // 2025–2027 holiday calendar (ir.theice.com, 2024-11 announcement).
 //
-// Half-day early closes (1 PM ET: day after Thanksgiving, Christmas Eve) are
-// deliberately NOT special-cased. On those days the chain is live 9:30 AM–1 PM
-// and the engine running its normal RTH cadence until the 1 PM close is fine;
-// post-1 PM the OPRA book simply stops printing and the existing staleness /
-// quality filters absorb it. Only full closures must zero out the session.
+// Half-day early closes (1 PM ET) ARE special-cased since 2026-12-09 (site handoff
+// OIL_EIA_LANE_AND_BITCOIN_AFTER_HOURS B1 step 10): the session ends at 1:00 PM,
+// so 1–4 PM on those days is not an options session — the engine pauses instead
+// of pricing against a chain that stopped printing, and the bitcoin 2, 3 and 4 PM
+// settles become after-hours events. Same dates as the site's
+// lib/tools/nyse-early-closes.json (US_MARKET_EARLY_CLOSES below).
 //
 // UPDATE ANNUALLY: append the next year's dates from the NYSE calendar before
 // the prior year lapses, or the bot will treat new-year holidays as trading
@@ -104,13 +105,42 @@ function isUsMarketHoliday(now = new Date()) {
 // Both the per-commodity snapshot scheduler AND the expiration-burst gate in
 // src/index.js depend on it returning false on weekends and holidays, so the
 // engine never prices an edge against a dark/frozen OPRA chain.
+// NYSE early closes (1:00 PM ET), mirroring the site's lib/tools/nyse-early-closes.json — extend both each December.
+const US_MARKET_EARLY_CLOSES = new Map([
+  ['2026-11-27', 13 * 60],
+  ['2026-12-24', 13 * 60],
+  ['2027-11-26', 13 * 60],
+  ['2028-07-03', 13 * 60],
+  ['2028-11-24', 13 * 60],
+]);
+
+/** The options session's close, as minutes after ET midnight, on the ET date of `now` (960 = 4:00 PM). */
+function sessionCloseMinute(now = new Date()) {
+  return US_MARKET_EARLY_CLOSES.get(etDateKey(now)) ?? 16 * 60;
+}
+
 function isOptionsMarketOpen(now = new Date()) {
   const et = new Date(now.toLocaleString('en-US', { timeZone: 'America/New_York' }));
   const day = et.getDay(); // 0=Sun, 6=Sat
   if (day === 0 || day === 6) return false;
   if (isUsMarketHoliday(now)) return false;
   const minutes = et.getHours() * 60 + et.getMinutes();
-  return minutes >= 9 * 60 + 30 && minutes < 16 * 60;
+  return minutes >= 9 * 60 + 30 && minutes < sessionCloseMinute(now);
+}
+
+/**
+ * Does the hourly settle closing at `closeMs` belong to the options session (site handoff B1 decision 1: an event
+ * belongs to the session it CLOSES in)? Trading day, top of the hour, 10:00 through the session close (4 PM, or
+ * 1 PM on a half day). Every other hourly settle is an after-hours event.
+ */
+function isOptionsSettleClose(closeMs) {
+  const d = new Date(closeMs);
+  const et = new Date(d.toLocaleString('en-US', { timeZone: 'America/New_York' }));
+  const day = et.getDay();
+  if (day === 0 || day === 6 || isUsMarketHoliday(d)) return false;
+  if (et.getMinutes() !== 0) return false;
+  const hour = et.getHours();
+  return hour >= 10 && hour * 60 <= sessionCloseMinute(d);
 }
 
 function num(v) {
@@ -315,4 +345,4 @@ export async function fetchPrevClose(ticker) {
   return close;
 }
 
-export { isOptionsMarketOpen, isUsMarketHoliday, passesDeltaFilter, passesQualityFilters, isSpeculativeOption };
+export { isOptionsMarketOpen, isOptionsSettleClose, sessionCloseMinute, isUsMarketHoliday, passesDeltaFilter, passesQualityFilters, isSpeculativeOption };

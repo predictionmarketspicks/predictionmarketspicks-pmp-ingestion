@@ -27,7 +27,7 @@ import { startCfBenchmarks, stopCfBenchmarks, isCfArmed, cfHealth, CF_SOURCE_TAG
 // isOptionsMarketOpen still lives in massive.js (pure utility, no provider
 // coupling). Lifecycle goes through the options-provider abstraction so the
 // chain source can swap via OPTIONS_PROVIDER env without engine changes.
-import { isOptionsMarketOpen } from './feeds/massive.js';
+import { isOptionsMarketOpen, isOptionsSettleClose } from './feeds/massive.js';
 import {
   startOptionsFeed,
   stopAllOptionsFeeds,
@@ -36,7 +36,7 @@ import {
 } from './feeds/options-provider.js';
 import { startYahooOil, stopYahooOil } from './feeds/yahoo-oil.js';
 import { computeSnapshot, discoverEvent, getLastInputSkip } from './engine/commodity-base.js';
-import { listAllCommodities, listEnabledCommodities } from './engine/commodities.js';
+import { listAllCommodities, listEnabledCommodities, afterHoursWakeMs } from './engine/commodities.js';
 import { startFlowAlerts } from './engine/flow-alerts.js';
 import { refreshCalibrationMaps, calibrationStatus } from './engine/calibration.js';
 import { refreshEngineRules, engineRulesStatus } from './engine/engine-rules.js';
@@ -170,11 +170,22 @@ function chainCaptureDue(commodity) {
   return last == null || Date.now() - last >= CHAIN_CAPTURE_INTERVAL_MS;
 }
 
-function intradayDue(config) {
-  const minMs = config.intradayMinIntervalMs;
+function intradayDue(config, afterHours = false) {
+  // After hours keeps its own clock and interval (site handoff OIL_EIA_LANE_AND_BITCOIN_AFTER_HOURS B1 step 8).
+  const minMs = afterHours ? config.afterHours?.intradayMinIntervalMs : config.intradayMinIntervalMs;
   if (!minMs) return true;
-  const last = LAST_INTRADAY_WRITE_MS.get(config.commodity);
+  const last = LAST_INTRADAY_WRITE_MS.get(afterHours ? `${config.commodity}:after_hours` : config.commodity);
   return last == null || Date.now() - last >= minMs;
+}
+
+/**
+ * Is the engine's current event one the after-hours price-action read prices? Only with the bitcoin
+ * `afterHours.enabled` flag on, and only for an hourly settle outside the options session (site handoff
+ * OIL_EIA_LANE_AND_BITCOIN_AFTER_HOURS B1). False for every other commodity and whenever the flag is off.
+ */
+function isAfterHoursEvent(config, ev) {
+  if (config.afterHours?.enabled !== true || !ev?.closeTime) return false;
+  return !isOptionsSettleClose(new Date(ev.closeTime).getTime());
 }
 
 // --- boot assertion (F8) ---
@@ -315,7 +326,10 @@ for (const config of enabledCommodities) {
   // it: an engine that deliberately stops off-hours must not page for stopping.
   markFeedRequired(`${config.commodity}_engine_loop`, {
     maxStaleMs: Math.max(config.snapshotIntervalMarketMs * 4, 20 * 60 * 1000),
-    requiredOffHours: !config.pauseSnapshotsOffHours,
+    // B1 step 9: with the after-hours read on, bitcoin's loop runs off-hours too, so it is watched off-hours
+    // (20-minute stale limit). Flag off: exactly as before.
+    requiredOffHours: !config.pauseSnapshotsOffHours || config.afterHours?.enabled === true,
+    ...(config.afterHours?.enabled === true ? { offHoursMaxStaleMs: 20 * 60 * 1000 } : {}),
   });
 }
 // N5b: the series each engine prices, so a Kalshi roll is visible on day one.
@@ -496,8 +510,13 @@ async function runSnapshotOnceInner(state) {
     return;
   }
   state.noEventSince = null;
+  // After hours (B1): an after-hours event is priced by the price-action read; an OPTIONS event is never priced
+  // while the options market is closed (the scheduler only wakes off-hours for after-hours events, so this is the
+  // belt behind that braces).
+  const afterHours = isAfterHoursEvent(config, state.currentEvent);
+  if (config.afterHours?.enabled === true && !afterHours && !isOptionsMarketOpen()) return;
   try {
-    const snap = await computeSnapshot(config, state.currentEvent);
+    const snap = await computeSnapshot(config, state.currentEvent, { afterHours });
     if (!snap) {
       // commodity-base logs the specific reason (missing pyth, missing chain,
       // etc.) — but only to stdout, where nothing watches it. Mirror it onto
@@ -618,7 +637,7 @@ async function runSnapshotOnceInner(state) {
     // ±intradayBandPct of spot ∪ any strike with a live two-sided book, so
     // actively-quoted wing strikes still get captured. Isolated in try/catch —
     // a history write outage must never block the primary upsert or Discord.
-    if (config.intradayHistory === true && intradayDue(config)) {
+    if (config.intradayHistory === true && intradayDue(config, snap.meta.afterHours === true)) {
       const band = config.intradayBandPct ?? 0.10;
       const spot = snap.meta.spotPrice;
       const banded = snap.rows.filter((r) => {
@@ -628,7 +647,7 @@ async function runSnapshotOnceInner(state) {
       });
       try {
         const { count: hist } = await insertCommodityEdgeIntraday(banded);
-        LAST_INTRADAY_WRITE_MS.set(config.commodity, Date.now());
+        LAST_INTRADAY_WRITE_MS.set(snap.meta.afterHours === true ? `${config.commodity}:after_hours` : config.commodity, Date.now());
         console.log(`[${config.commodity}] intraday history: +${hist} rows (band ±${(band * 100).toFixed(0)}%, ${banded.length}/${snap.rows.length} strikes)`);
       } catch (err) {
         console.warn(`[${config.commodity}] intraday history write failed: ${err?.message || err}`);
@@ -735,7 +754,10 @@ async function runSnapshotOnceInner(state) {
     const oilRollover =
       config.commodity === 'oil' ? findOilRollover(snap.meta.eventCloseAt) : null;
 
-    if (top && snap.meta.topTier !== 'NO_EDGE' && oilRollover) {
+    if (snap.meta.afterHours === true) {
+      // B1 decision 7: an after-hours WATCH read is never alerted, never posted as a pick, never revalidated.
+      console.log(`[${config.commodity}] after hours: discord, mint post and revalidate skipped (WATCH read)`);
+    } else if (top && snap.meta.topTier !== 'NO_EDGE' && oilRollover) {
       console.log(
         `[${config.commodity}] discord+revalidate suppressed — rollover ${oilRollover.fromContract}→${oilRollover.toContract} active`,
       );
@@ -781,7 +803,7 @@ async function runSnapshotOnceInner(state) {
     // Revalidate still runs during rollover — the page-side guard
     // (lib/tools/oil-edge.ts findActiveRollover) re-renders with the banner
     // and PASS rows, so a fresh build is desirable, not harmful.
-    if (tagOk || bypass) {
+    if ((tagOk || bypass) && snap.meta.afterHours !== true) {
       revalidateCommodityEdge(config.commodity)
         .then((r) => console.log(`[${config.commodity}] revalidate strategy=${r.strategy} ok=${r.ok}`))
         .catch((err) => console.warn(`[${config.commodity}] revalidate threw`, err?.message || err));
@@ -830,6 +852,21 @@ function scheduleSnapshot(state) {
   // is universal: the bot only trades 10–4 on trading days the market is open.
   // (Every enabled commodity already sets pauseSnapshotsOffHours=true; dropping
   // the condition just makes any future non-pause commodity safe by default.)
+  // After hours (site handoff OIL_EIA_LANE_AND_BITCOIN_AFTER_HOURS B1 step 2): with bitcoin's flag on, the dormant
+  // gate's one exception — wake at the after-hours interval. runSnapshotOnceInner refreshes a closed event first and
+  // prices only an after-hours one; the expiration burst stays market-hours only. Every other commodity stays dormant.
+  const afterHoursDelay = afterHoursWakeMs(config, { inBurst, marketOpen });
+  if (afterHoursDelay != null) {
+    if (state.lastCadence !== 'after_hours') {
+      console.log(`[${config.commodity}] cadence → after_hours (delay=${afterHoursDelay}ms)`);
+      state.lastCadence = 'after_hours';
+    }
+    state.snapshotTimer = setTimeout(async () => {
+      await runSnapshotOnce(state);
+      scheduleSnapshot(state);
+    }, afterHoursDelay);
+    return;
+  }
   if (!inBurst && !marketOpen) {
     if (state.lastCadence !== 'dormant') {
       console.log(`[${config.commodity}] cadence → dormant (market closed — snapshots paused)`);

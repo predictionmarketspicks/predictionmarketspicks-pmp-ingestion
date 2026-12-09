@@ -18,7 +18,7 @@
 import { probAboveStrike, probAboveStrikePhysical, probAboveTwap, yearFraction } from './options.js';
 import { computeDealerGamma } from './gamma.js';
 import { estimateDrift } from './drift.js';
-import { warmVolCache, estimateVol } from './vol.js';
+import { warmVolCache, estimateVol, getRealizedVol20 } from './vol.js';
 import { getShortHorizonStats } from './short-horizon-vol.js';
 import { getCalibrationMap, applyCalibration, isCalibrationActive, getVarianceClock } from './calibration.js';
 import { effectiveYearFraction, resolveVarianceClock } from './variance-clock.js';
@@ -696,7 +696,10 @@ export function resolveTwapMu({ muRaw, muClamped = null, scale = BTC_MU_SCALE, c
 
 // Returns { meta, rows } shaped for the supabase writer. Returns null if any
 // upstream feed has no data yet (cold-start race) or a fail-open guard fires.
-export async function computeSnapshot(config, event, { now = new Date() } = {}) {
+// `afterHours` (site handoff OIL_EIA_LANE_AND_BITCOIN_AFTER_HOURS_2026-12-09 B1): bitcoin's price-action read outside
+// US options hours. No chain, no ETF ratio, no smile, no IV; σ = α·(15-min realized) + (1−α)·(20-day realized). Every
+// branch it adds is guarded by `afterHours`, so with it false this function is byte-for-byte the daytime engine.
+export async function computeSnapshot(config, event, { now = new Date(), afterHours = false } = {}) {
   // Cleared on every call; set only on the "an input never arrived" exits below.
   lastInputSkip.delete(config.commodity);
   // Spot source ladder (oil-specific path is the most complex):
@@ -719,7 +722,7 @@ export async function computeSnapshot(config, event, { now = new Date() } = {}) 
   // synthetic needs the live USO mid that already rides on every chain
   // contract as underlyingPrice. For Pyth/Yahoo paths the order doesn't
   // matter, so we always fetch chain first to keep one code path.
-  const chain = getChain(config.underlyingEtf);
+  const chain = afterHours ? null : getChain(config.underlyingEtf);
 
   let spot = null;
   // Bitcoin only: the ref/pub pair from getBtcSpot(). Null on every other
@@ -875,7 +878,7 @@ export async function computeSnapshot(config, event, { now = new Date() } = {}) 
     });
     return null;
   }
-  if (!chain || !chain.contracts || chain.contracts.length === 0) {
+  if (!afterHours && (!chain || !chain.contracts || chain.contracts.length === 0)) {
     console.warn(
       `[${config.commodity}] empty chain — skipping snapshot (chain=${chain ? 'present' : 'null'}, contracts=${chain?.contracts?.length ?? 0})`,
     );
@@ -887,9 +890,10 @@ export async function computeSnapshot(config, event, { now = new Date() } = {}) 
   }
 
   const spotPrice = spot.price;
-  let etfPrice =
-    chain.contracts.find((c) => c.underlyingPrice != null)?.underlyingPrice || null;
-  if (!etfPrice) {
+  let etfPrice = afterHours
+    ? null
+    : chain.contracts.find((c) => c.underlyingPrice != null)?.underlyingPrice || null;
+  if (!afterHours && !etfPrice) {
     try {
       etfPrice = await fetchPrevClose(config.underlyingEtf);
     } catch (err) {
@@ -901,7 +905,7 @@ export async function computeSnapshot(config, event, { now = new Date() } = {}) 
       return null;
     }
   }
-  if (!etfPrice || etfPrice <= 0 || spotPrice <= 0) {
+  if (afterHours ? !(spotPrice > 0) : !etfPrice || etfPrice <= 0 || spotPrice <= 0) {
     console.warn(
       `[${config.commodity}] bad spot/etf — skipping snapshot (etfPrice=${etfPrice}, spotPrice=${spotPrice})`,
     );
@@ -912,7 +916,7 @@ export async function computeSnapshot(config, event, { now = new Date() } = {}) 
     return null;
   }
 
-  const ratio = etfPrice / spotPrice;
+  const ratio = afterHours ? null : etfPrice / spotPrice;
   const closeMs = new Date(event.closeTime).getTime();
   const T = yearFraction(now.getTime() / 1000, closeMs / 1000);
   if (T <= 0) {
@@ -922,7 +926,7 @@ export async function computeSnapshot(config, event, { now = new Date() } = {}) 
     return null;
   }
 
-  const smile = buildIvSmile(chain.contracts, etfPrice);
+  const smile = afterHours ? null : buildIvSmile(chain.contracts, etfPrice);
 
   // Variance clock — SHADOW (METALS_EDGE_VARIANCE_CLOCK_2026-10-23 PART 2.3).
   // gold/silver only (config.varianceClock). T_clock prices a second probability,
@@ -964,6 +968,13 @@ export async function computeSnapshot(config, event, { now = new Date() } = {}) 
     await warmVolCache(config.commodity, { now });
   } catch (err) {
     console.warn(`[${config.commodity}] vol cache warm failed: ${err?.message || err}`);
+  }
+  // After hours the 20-day realized vol REPLACES the options term of the σ blend; without it there is no honest σ.
+  const rv20AfterHours = afterHours ? getRealizedVol20(config.commodity) : null;
+  if (afterHours && rv20AfterHours == null) {
+    console.warn(`[${config.commodity}] after hours: no 20-day realized vol — skipping snapshot`);
+    lastInputSkip.set(config.commodity, { reason: 'no_realized_vol', detail: { session: 'after_hours' } });
+    return null;
   }
   const muUsed = driftEst?.mu ?? null;
   const muSource = driftEst?.source ?? 'fallback_zero';
@@ -1144,8 +1155,8 @@ export async function computeSnapshot(config, event, { now = new Date() } = {}) 
     if (rawMarket.floorStrike == null) continue;
     const market = mergeLiveQuote(rawMarket);
     const kSpot = market.floorStrike;
-    const kEtf = kSpot * ratio;
-    const ivResult = smile.ivAt(kEtf);
+    const kEtf = afterHours ? null : kSpot * ratio;
+    const ivResult = afterHours ? null : smile.ivAt(kEtf);
     const iv = ivResult?.iv ?? null;
     const ivSpeculative = !!ivResult?.speculative;
 
@@ -1255,6 +1266,41 @@ export async function computeSnapshot(config, event, { now = new Date() } = {}) 
           probClock = probAboveStrikePhysical(spotPrice, kSpot, Tclock, muForPhysical, sigmaIvBlend);
         }
       }
+    } else if (afterHours && T > 0 && config.twapWindowSeconds != null) {
+      // After-hours price-action read (B1 decisions 3–4): the TWAP path above with the options term replaced by the
+      // 20-day realized number. No risk-neutral (options) prob; prob_physical carries the read, model_version stays
+      // v2_physical so every reader keeps reading prob_physical.
+      const q = config.dividendYield ?? DIVIDEND_YIELD;
+      const muScale = config.driftMuScale ?? 1;
+      let sigmaPhysical = rv20AfterHours;
+      let muPhysicalForTwap = muUsed != null ? muUsed * muScale : (RISK_FREE_RATE - q);
+      let twapScale = 1;
+      if (shStats != null) {
+        sigmaPhysical = alphaShortHorizon * shStats.sigma_annual + (1 - alphaShortHorizon) * rv20AfterHours;
+        muPhysicalForTwap = resolveTwapMu({
+          muRaw: shStats.mu_annual_raw,
+          muClamped: shStats.mu_annual,
+          scale: config.shortHorizonMuScale ?? BTC_MU_SCALE,
+          capAnnual: config.shortHorizonMuCapAnnual ?? BTC_MU_CAP_ANNUAL,
+        });
+        rowMuUsed = muPhysicalForTwap;
+        rowMuSource = `pyth_short_horizon_${config.shortHorizonLookbackMin ?? 15}m`;
+      } else if (eventColdBuffer) {
+        twapScale = config.shortHorizonVolScale ?? 1;
+      }
+      probPhysical = probAboveTwap(
+        spotPrice,
+        kSpot,
+        T,
+        muPhysicalForTwap,
+        sigmaPhysical,
+        config.twapWindowSeconds,
+        twapScale,
+        shortHorizonCapHours,
+      );
+      sigmaBlendVal = rv20AfterHours;
+      sigmaRv20Val = rv20AfterHours;
+      sigmaSource = `realized_15m_20d_alpha_${alphaShortHorizon.toFixed(2)}`;
     }
 
     const kalshiProb = kalshiYesImpliedProb(market);
@@ -1314,7 +1360,8 @@ export async function computeSnapshot(config, event, { now = new Date() } = {}) 
     // v2Available already guarantees kalshiProb is non-null and > 0 (it is a
     // precondition of physicalEdge), so the calibrated edge below is safe.
     const calMap = getCalibrationMap(config.commodity);
-    const calibratedProb = v2Available ? applyCalibration(calMap, probPhysical) : null;
+    // The calibration maps were fitted on the options model; the after-hours read is a different model, uncalibrated.
+    const calibratedProb = v2Available && !afterHours ? applyCalibration(calMap, probPhysical) : null;
     const calibrationMapId = calibratedProb != null ? calMap.id : null;
     // ACTIVE means calibration owns the decision: direction, edge, tier, alert
     // and the bot's sizing all read one basis. Shadow stores and observes only.
@@ -1684,7 +1731,8 @@ export async function computeSnapshot(config, event, { now = new Date() } = {}) 
     // demotions on a row whose side cleared the gate (never a quality flag, never the
     // entry floor, which runs after this and is DB-enforced too); `alert` tags a hot pot.
     const ruleVerdict = applyEngineRules(ruleContext({
-      commodity: config.commodity,
+      // After hours: scope 'bitcoin-edge-afterhours' (engine-rules.js COMMODITY_TO_SLUG), never bitcoin-edge's rules.
+      commodity: afterHours ? `${config.commodity}-afterhours` : config.commodity,
       now,
       // The direction computed above, pre-rules -- lets a rule target one side
       // of a price band (see PREDICATE_KEYS note on 'direction').
@@ -1763,6 +1811,7 @@ export async function computeSnapshot(config, event, { now = new Date() } = {}) 
       kalshi_yes_ask: market.yesAsk ?? null,
       kalshi_volume_24h: Math.round(market.volume24h ?? 0),
       kalshi_open_int: Math.round(market.openInterest ?? 0),
+      ...(afterHours ? { snapshot_type: 'after_hours' } : {}),
       options_iv: iv ?? null,
       options_prob: optProb ?? null,
       edge_pp: edge ?? null,                  // V1 frozen for backtest A/B
@@ -1937,7 +1986,7 @@ export async function computeSnapshot(config, event, { now = new Date() } = {}) 
   // Dealer gamma — uses the same ETF chain + spot + T already in scope. UNIQUE
   // (commodity, snapshot_date) on commodity_gamma_snapshots means intraday
   // ticks update the same row; tomorrow gets a new one.
-  const gamma = computeDealerGamma({
+  const gamma = afterHours ? null : computeDealerGamma({
     contracts: chain.contracts,
     etfSpot: etfPrice,
     T,
@@ -1958,7 +2007,7 @@ export async function computeSnapshot(config, event, { now = new Date() } = {}) 
       eventCloseAt: new Date(closeMs).toISOString(),
       spotPrice,
       etfPrice,
-      atmIv: smile.atmIv,
+      atmIv: afterHours ? null : smile.atmIv,
       generatedAt: now.toISOString(),
       hoursToClose: (closeMs - now.getTime()) / 3.6e6,
       strikeCount: filteredRows.length,
@@ -2003,7 +2052,10 @@ export async function computeSnapshot(config, event, { now = new Date() } = {}) 
       // directional call buying tends to show up first, are already truncated.
       // Widening the fetch is a separate (vendor-cost) decision; capturing what we
       // already have costs nothing and is strictly better than discarding it.
-      chainContracts: chain.contracts,
+      chainContracts: afterHours ? [] : chain.contracts,
+      // B1: an after-hours price-action snapshot — index.js skips chain capture, gamma, Discord, the mint post and
+      // the revalidate for it.
+      afterHours,
       underlyingEtf: config.underlyingEtf,
       fredDivergenceBp,
       fredObservationDate,

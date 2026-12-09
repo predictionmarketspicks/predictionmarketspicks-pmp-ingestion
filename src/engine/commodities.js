@@ -44,6 +44,52 @@ import {
   BTC_STRIKE_BAND_PCT,
   BTC_MIN_SECONDS_TO_CLOSE,
 } from './thresholds.js';
+import { isOptionsMarketOpen, isOptionsSettleClose } from '../feeds/massive.js';
+
+const MON = { JAN: 0, FEB: 1, MAR: 2, APR: 3, MAY: 4, JUN: 5, JUL: 6, AUG: 7, SEP: 8, OCT: 9, NOV: 10, DEC: 11 };
+
+/**
+ * KXBTCD event ticker → its close instant. Tickers encode the ET wall clock of the close: KXBTCD-26DEC0917 closes
+ * 2026-12-09 17:00 ET. Exported for tests; null when the ticker does not parse.
+ */
+export function kxbtcdCloseMs(eventTicker) {
+  const m = String(eventTicker).match(/-(\d{2})([A-Z]{3})(\d{2})(\d{2})$/);
+  if (!m || MON[m[2]] == null) return null;
+  const y = 2000 + Number(m[1]), mo = MON[m[2]], d = Number(m[3]), h = Number(m[4]);
+  // ET offset for that date: probe noon UTC of the day (DST changes at 2 AM, never inside the settle hours).
+  const probe = new Date(Date.UTC(y, mo, d, 12));
+  const etNoon = new Date(probe.toLocaleString('en-US', { timeZone: 'America/New_York' }));
+  const offsetMs = probe.getTime() - Date.UTC(etNoon.getFullYear(), etNoon.getMonth(), etNoon.getDate(), etNoon.getHours(), etNoon.getMinutes());
+  return Date.UTC(y, mo, d, h) + offsetMs;
+}
+
+/**
+ * Bitcoin's event filter (site handoff OIL_EIA_LANE_AND_BITCOIN_AFTER_HOURS B1 step 1). Flag off: today's filter,
+ * byte for byte — the ET close hour 10–16. Flag on: inside the options window, options-session events only; outside
+ * it, every other (after-hours) hourly event still open. No event is ever priced by both models.
+ */
+export function bitcoinEventFilter(ev, { afterHoursEnabled, nowMs = Date.now() } = {}) {
+  const m = String(ev?.event_ticker).match(/(\d{2})$/);
+  if (!m) return false;
+  if (!afterHoursEnabled) {
+    const hour = Number(m[1]);
+    return hour >= 10 && hour <= 16;
+  }
+  const closeMs = kxbtcdCloseMs(ev.event_ticker);
+  if (closeMs == null) return false;
+  if (isOptionsMarketOpen(new Date(nowMs))) return isOptionsSettleClose(closeMs);
+  return !isOptionsSettleClose(closeMs) && closeMs > nowMs;
+}
+
+/**
+ * The scheduler's one exception to the market-closed dormant gate (site handoff B1 step 2): the wake interval for
+ * an engine whose after-hours read is switched on, else null (stay dormant). The expiration burst and the open
+ * market never reach here; every commodity without `afterHours.enabled` returns null. Pure; index.js calls it.
+ */
+export function afterHoursWakeMs(config, { inBurst, marketOpen }) {
+  if (inBurst || marketOpen) return null;
+  return config?.afterHours?.enabled === true ? config.afterHours.snapshotIntervalMs : null;
+}
 
 export const COMMODITIES = {
   silver: {
@@ -599,12 +645,13 @@ export const COMMODITIES = {
     // Aligns the engine with the public surface (article + tool page) that
     // ships only these 7 settles. Added 2026-05-16 after Kalshi API revealed
     // KXBTCD is hourly, not twice-daily as Phase 4 originally assumed.
-    eventFilter: (ev) => {
-      const m = String(ev.event_ticker).match(/(\d{2})$/);
-      if (!m) return false;
-      const hour = Number(m[1]);
-      return hour >= 10 && hour <= 16;
-    },
+    // `events.filter(filter)` passes (ev, index): the filter reads the clock itself.
+    eventFilter: (ev) => bitcoinEventFilter(ev, { afterHoursEnabled: COMMODITIES.bitcoin.afterHours.enabled === true }),
+    // After hours (site handoff OIL_EIA_LANE_AND_BITCOIN_AFTER_HOURS_2026-12-09 B1): a price-action read on every
+    // other hourly settle — evenings, nights, weekends, market holidays, half-day afternoons. No options input
+    // (σ = α·15-min realized + (1−α)·20-day realized), WATCH only, graded on its own track. SHIPS SWITCHED OFF:
+    // B4 flips `enabled` (Benny's stop). While false the daytime engine is byte-for-byte unchanged.
+    afterHours: { enabled: false, snapshotIntervalMs: 60_000, intradayMinIntervalMs: 15 * 60_000 },
   },
   spx: {
     commodity: 'spx',

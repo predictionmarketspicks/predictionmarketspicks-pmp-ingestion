@@ -146,7 +146,9 @@ export async function upsertCommodityEdgeRows(rows) {
   for (const r of rows) {
     const { write, key } = _shouldPersist(r);
     if (write) {
-      toWrite.push({ ...r, snapshot_type: tag, _throttleKey: key });
+      // A row that names its own type (bitcoin's 'after_hours' price-action read, site handoff B1) keeps it; every
+      // other row takes the writer tag exactly as before.
+      toWrite.push({ ...r, snapshot_type: r.snapshot_type ?? tag, _throttleKey: key });
     } else {
       throttled++;
     }
@@ -212,6 +214,9 @@ export async function insertCommodityEdgeIntraday(rows) {
     kalshi_yes_bid: r.kalshi_yes_bid ?? null,
     kalshi_yes_ask: r.kalshi_yes_ask ?? null,
     prob_clock: r.prob_clock ?? null,
+    // Site handoff OIL_EIA_LANE_AND_BITCOIN_AFTER_HOURS B1 step 5 (column added by the site's B2 migration):
+    // 'after_hours' for bitcoin's price-action read, the writer tag for everything else.
+    snapshot_type: r.snapshot_type ?? writerTag(),
   }));
   const sb = getClient();
   const { data, error } = await sb

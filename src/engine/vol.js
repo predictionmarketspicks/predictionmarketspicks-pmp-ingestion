@@ -123,6 +123,16 @@ export function estimateVol(iv, commodity) {
   return blendFromCache(iv, commodity);
 }
 
+/**
+ * The cached 20-day realized vol (annualized) for a commodity, or null when the cache is cold or the fetch failed.
+ * Read by the bitcoin after-hours path (site handoff OIL_EIA_LANE_AND_BITCOIN_AFTER_HOURS B1 decision 4), which
+ * replaces the options term of the σ blend with this number. Call after warmVolCache().
+ */
+export function getRealizedVol20(commodity) {
+  const cached = _rvCache.get(commodity);
+  return cached && Number.isFinite(cached.rv) && cached.rv > 0 ? cached.rv : null;
+}
+
 // Async one-shot — useful for scripts/tests. Warms cache, then blends.
 export async function estimateVolAsync(iv, commodity, opts = {}) {
   await warmVolCache(commodity, opts);

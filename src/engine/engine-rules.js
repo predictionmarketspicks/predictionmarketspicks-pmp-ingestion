@@ -160,6 +160,9 @@ const COMMODITY_TO_SLUG = {
   gold: 'gold-edge',
   oil: 'oil-edge',
   bitcoin: 'bitcoin-edge',
+  // Bitcoin's after-hours price-action read (site handoff OIL_EIA_LANE_AND_BITCOIN_AFTER_HOURS B1 step 7): its own
+  // scope, so the bitcoin-edge rules neither apply to nor learn from it. computeSnapshot passes this key after hours.
+  'bitcoin-afterhours': 'bitcoin-edge-afterhours',
 };
 
 let _enabled = false;

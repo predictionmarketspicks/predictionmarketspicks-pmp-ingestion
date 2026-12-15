@@ -69,6 +69,7 @@ import {
   fetchUngradedFifteenMinWindows,
 } from '../delivery/supabase.js';
 import { registerFeed, markFeedRequired, setFeedStatus, recordTick } from '../observability/health.js';
+import { getMetalsLiveTop } from '../feeds/kalshi-btc15m.js';
 
 const KALSHI_API_BASE =
   process.env.KALSHI_API_BASE || 'https://api.elections.kalshi.com/trade-api/v2';
@@ -96,6 +97,10 @@ const PRE_OPEN_WINDOW_MS = 20 * 60_000;
 // 1 s slack absorbs timer jitter so a 15 s metal never skips every other tick.
 const CAPTURE_EVERY_MS = 15_000;
 const CAPTURE_SLACK_MS = 1_000;
+// B2: while the capture socket has a live book for the open window (and its strike is
+// known), the REST listing is re-read only this often — the book comes from the socket.
+// That is what keeps gold's 5 s clock from becoming 12 Kalshi REST calls a minute.
+const DISCOVERY_TTL_MS = Number(process.env.METALS_15M_DISCOVERY_TTL_MS || 15_000);
 // U2(a): tick counts by quality, logged once an hour per metal.
 const QUALITY_LOG_EVERY_MS = 60 * 60_000;
 
@@ -186,7 +191,20 @@ const state = {
   lastCaptureAt: {}, // commodity → ms of the last observation write
   lastSettleCaptureAt: {}, // commodity → ms of the last settle-spot capture
   signalSent: {}, // commodity → market ticker whose signal capture already landed
+  discovery: {}, // series → { at, markets } (B2 REST cache)
+  bookSource: {}, // commodity → { ws, rest } tick counts, for /health
 };
+
+/**
+ * Pure: can a cached REST listing be reused at `now`? Only while it is young, still has the
+ * open window, that window's strike is locked, and the socket has its book.
+ */
+export function discoveryReusable(cache, now, hasLiveTop, ttlMs = DISCOVERY_TTL_MS) {
+  if (!cache || !(now - cache.at < ttlMs)) return false;
+  const { active } = classifyWindows(cache.markets, now);
+  if (!active || numOrNull(active.floor_strike) === null) return false;
+  return hasLiveTop(active.ticker);
+}
 
 // ── loop timing (pure, exported for tests) ───────────────────────────────────
 
@@ -392,7 +410,7 @@ export function classifyWindows(markets, now = Date.now()) {
 
 // ── payload ──────────────────────────────────────────────────────────────────
 
-export function buildPayload(cfg, { markets, spot, stats, now = Date.now() }) {
+export function buildPayload(cfg, { markets, spot, stats, now = Date.now(), liveTop = null }) {
   const { active, next } = classifyWindows(markets, now);
   const nowIso = new Date(now).toISOString();
 
@@ -433,8 +451,11 @@ export function buildPayload(cfg, { markets, spot, stats, now = Date.now() }) {
   const tauYears = Math.max(0, (closeMs - now) / 1000) / SECONDS_PER_YEAR;
   const strike = numOrNull(active.floor_strike);
 
-  const bid = priceCents(active, 'yes_bid');
-  const ask = priceCents(active, 'yes_ask');
+  // B2: the capture socket's book when it has one for this market (fresher than a REST
+  // read), else the REST listing's quote. Same whole-cent rounding either way.
+  const bookSource = liveTop ? 'ws' : 'rest';
+  const bid = liveTop ? liveTop.yesBid : priceCents(active, 'yes_bid');
+  const ask = liveTop ? liveTop.yesAsk : priceCents(active, 'yes_ask');
   const mid = bid !== null && ask !== null ? (bid + ask) / 2 : null;
 
   const sigma = stats?.sigma_annual ?? null;
@@ -543,6 +564,7 @@ export function buildPayload(cfg, { markets, spot, stats, now = Date.now() }) {
         mid,
         volume_fp: fpNum(active, 'volume'),
         oi_fp: fpNum(active, 'open_interest'),
+        source: bookSource,
       },
       fee_band_pp: band,
       divergence_pp: divergence,
@@ -572,10 +594,22 @@ export async function runMetalOnce(cfg, { now = Date.now() } = {}) {
   let observed = false;
   let quality = 'error';
   try {
-    const markets = await fetchWindows(cfg.series, { now });
+    const hasLiveTop = (ticker) => getMetalsLiveTop(ticker) != null;
+    const cached = state.discovery[cfg.series];
+    let markets;
+    if (discoveryReusable(cached, now, hasLiveTop)) {
+      markets = cached.markets;
+    } else {
+      markets = await fetchWindows(cfg.series, { now });
+      state.discovery[cfg.series] = { at: now, markets };
+    }
+    const { active: activeMkt } = classifyWindows(markets, now);
+    const liveTop = activeMkt ? getMetalsLiveTop(activeMkt.ticker) : null;
+    const bs = (state.bookSource[cfg.commodity] ??= { ws: 0, rest: 0 });
+    if (activeMkt) bs[liveTop ? 'ws' : 'rest'] += 1;
     const spot = getPrice(cfg.pythSymbol);
     const stats = getShortHorizonStats(cfg.commodity, { lookbackMin: 15, now: new Date(now) });
-    const envelope = buildPayload(cfg, { markets, spot, stats, now });
+    const envelope = buildPayload(cfg, { markets, spot, stats, now, liveTop });
 
     await upsertWidgetPayloads(cfg.slug, publicEnvelope(envelope), ['hero']);
     written += 1;
@@ -887,6 +921,8 @@ export function getMetals15mState() {
     // U2(a): ticks by quality per metal — the current hour so far and the last full one.
     qualityThisHour: { since: new Date(state.qualitySince).toISOString(), counts: state.quality },
     qualityLastHour: state.qualityLastHour,
+    // B2: ticks priced off the capture socket's book vs the REST listing, since boot.
+    bookSource: state.bookSource,
     intervalsMs: Object.fromEntries(
       Object.values(METALS).map((m) => [m.commodity, m.activeIntervalMs ?? ACTIVE_INTERVAL_MS]),
     ),

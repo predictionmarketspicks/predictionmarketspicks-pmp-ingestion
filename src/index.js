@@ -19,7 +19,7 @@ import { startPyth, stopAllPyth, hasPythFeed, refreshWtiContracts, WTI_FRONT_MON
 import { WTI_PROXY_SYMBOL } from './feeds/wti-proxy.js';
 import { startBrtiSpot, stopBrtiSpot, BRTI_SOURCE_TAG } from './feeds/brti-spot.js';
 import { startCoinbaseWs } from './feeds/coinbase-ws.js';
-import { startKalshiBtc15m, getBook1sHealth } from './feeds/kalshi-btc15m.js';
+import { startKalshiBtc15m, getBook1sHealth, startMetals15mCapture, getMetals15mCaptureHealth } from './feeds/kalshi-btc15m.js';
 import { startWtiReleaseRecorder } from './feeds/kalshi-wti15m-release.js';
 import { startPolymarketUsUpdown, getPolymarketUsUpdownHealth } from './feeds/polymarket-us-updown.js';
 import { startPolymarketUsHorizonDetector } from './feeds/polymarket-us-horizon-detector.js';
@@ -1013,6 +1013,9 @@ async function bootstrapAll() {
   // KXWTI15M book around EIA petroleum releases (site handoff OIL_EIA_LANE_AND_BITCOIN_AFTER_HOURS A3): its own
   // socket, connected only for the release-hour windows. Not a required feed. WTI_RELEASE_RECORDER=0 to switch off.
   startWtiReleaseRecorder();
+  // KXGOLD15M + KXSILVER15M book/tape capture (same factory, its own socket; GOLD B2 /
+  // SILVER U6, 2026-12-14). Not a required feed. METALS15M_CAPTURE_ENABLED=0 to switch off.
+  startMetals15mCapture();
   // Polymarket US 5m/15m Up/Down book + the permanent 5m ledger (the site's 5-Minute Board).
   // Not a required feed. POLY_US_UPDOWN_ENABLED=0 to switch off.
   startPolymarketUsUpdown();
@@ -1229,6 +1232,9 @@ const server = http.createServer((req, res) => {
     // counts rows actually INSERTED, not frames received — a healthy socket is not a
     // populated table. Aggregates only; no index value.
     snap.crypto15m = { book1s: getBook1sHealth() };
+    // Gold + silver 15-minute book/tape capture — same shape as book1s, plus `idle` (nothing
+    // listed, socket closed on purpose) and `liveSince`.
+    snap.metals15mCapture = getMetals15mCaptureHealth();
     snap.polyUsUpdown = getPolymarketUsUpdownHealth();
     snap.engine = {
       env: ENGINE_ENV,

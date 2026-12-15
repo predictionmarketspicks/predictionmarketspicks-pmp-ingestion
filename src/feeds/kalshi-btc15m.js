@@ -45,6 +45,21 @@
 // database grades it. Kill switch: BTC15M_LOCK_ENABLED=0.
 //
 // Kill switch: BTC15M_CAPTURE_ENABLED=0.
+//
+// ── ONE FACTORY, KEYED BY SERIES (GOLD_EDGE_15M_A_PLUS B2 + SILVER U6, 2026-12-14) ──
+// createFifteenMinCapture({ series: [{ series, commodity }], … }) builds an independent
+// recorder: its own socket, roll, buffers, flush and watchdog. Two instances run:
+//   btc     — KXBTC15M, exactly as before (deterministic tickers, public spot, lock rows).
+//   metals  — KXGOLD15M + KXSILVER15M on ONE socket (commodity 'gold' / 'silver'):
+//             the same 5 s book, 10 s tape with taker side, first touch, rows rolled
+//             into fifteen_min_book_windows and culled at 14 days by the same cron.
+//             pub_spot* stay NULL — the engine's vendor quote never goes in a table.
+//             Metals are not 24/7 (daily break, weekends), so the pair is filtered to
+//             what Kalshi has LISTED (REST, once per roll + every 60 s while short),
+//             and the socket closes when nothing is listed — subscribing an unknown or
+//             empty ticker list is never sent. Kill switch: METALS15M_CAPTURE_ENABLED=0.
+// The metals engine (engine/metals-15m.js) reads its live book from this socket
+// (getMetalsLiveTop); REST stays for window discovery, strike and fallback.
 
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import WebSocket from 'ws';
@@ -86,6 +101,12 @@ export function windowCloseMs(nowMs) {
 
 /** KXBTC15M market ticker for the window closing at `closeMs` (ticker encodes ET close). */
 export function btc15mTicker(closeMs) {
+  return fifteenMinTicker(SERIES, closeMs);
+}
+
+/** Any 15-minute series' market ticker for the window closing at `closeMs`. Same shape on
+ *  KXBTC15M, KXGOLD15M and KXSILVER15M (checked 2026-12-14: KXGOLD15M-26DEC142215-15). */
+export function fifteenMinTicker(series, closeMs) {
   const parts = Object.fromEntries(
     new Intl.DateTimeFormat('en-US', {
       timeZone: 'America/New_York',
@@ -94,7 +115,7 @@ export function btc15mTicker(closeMs) {
       .formatToParts(new Date(closeMs))
       .map((p) => [p.type, p.value]),
   );
-  const ev = `${SERIES}-${parts.year}${MON[Number(parts.month) - 1]}${parts.day}${parts.hour}${parts.minute}`;
+  const ev = `${series}-${parts.year}${MON[Number(parts.month) - 1]}${parts.day}${parts.hour}${parts.minute}`;
   return { market: `${ev}-${parts.minute}`, event: ev };
 }
 
@@ -145,13 +166,13 @@ export function bookTop(book) {
 }
 
 /** One `trade` msg → a raw print (aggregated by aggregateTrades before writing); null when unusable. */
-export function tradeRow(msg, eventOf) {
+export function tradeRow(msg, eventOf, commodity = COMMODITY) {
   const price = num(msg.yes_price_dollars), count = num(msg.count_fp);
   const tsMs = msg.ts_ms ?? (msg.ts != null ? msg.ts * 1000 : null);
   if (!msg.trade_id || !msg.market_ticker || price == null || count == null || tsMs == null) return null;
   if (msg.taker_side !== 'yes' && msg.taker_side !== 'no') return null;
   return {
-    commodity: COMMODITY,
+    commodity,
     market_ticker: msg.market_ticker,
     event_ticker: eventOf(msg.market_ticker),
     ts: new Date(tsMs).toISOString(),
@@ -261,13 +282,13 @@ export function firstTouchRows(event, ft) {
 }
 
 /** One sampled second → a fifteen_min_book_5s row; null when the book has neither side. */
-export function bookRow({ market, event, closeMs }, book, observedMs, spot) {
+export function bookRow({ market, event, closeMs, commodity = COMMODITY }, book, observedMs, spot) {
   if (!book?.ready) return null;
   const top = bookTop(book);
   if (top.yesBid == null && top.yesAsk == null) return null;
   const tau = closeMs - observedMs;
   return {
-    commodity: COMMODITY,
+    commodity,
     market_ticker: market,
     event_ticker: event,
     observed_at: new Date(observedMs).toISOString(),
@@ -283,304 +304,7 @@ export function bookRow({ market, event, closeMs }, book, observedMs, spot) {
   };
 }
 
-// ── state ─────────────────────────────────────────────────────────────────────
-
-let ws = null;
-let stopRequested = false;
-let reconnectTimer = null;
-let reconnectAttempts = 0;
-let sampleTimer = null;
-let flushTimer = null;
-let rollTimer = null;
-let watchdogTimer = null;
-let cmdId = 100;
-const startedAt = Date.now();
-
-/** market_ticker → { market, event, closeMs } for the subscribed pair. */
-let windows = new Map();
-const books = new Map(); // market_ticker → book
-const sids = new Map(); // channel → sid
-const lastSeq = new Map(); // sid → seq
-
-let bookBuf = [];
-let tradeBuf = []; // raw prints, aggregated at flush
-let tradeRetry = []; // aggregated rows from a failed flush
-let touchBuf = []; // first-touch rows for windows that have rolled off
-let lockBuf = []; // R-AVG-LOCK decision rows (≤ 5 per window)
-/** market_ticker → { event, fromOpen, ft } for the live window's first-touch tracking. */
-const touchState = new Map();
-/** market → last 5s book bucket stored (bookBucketToStore). */
-const lastBookBucket = new Map();
-/** Event-loop delay histogram (perf_hooks), reset every minute by the watchdog tick. */
-let loopLag = null;
-let loopLagLastMinP99 = null;
-let flushing = false;
-
-const stats = {
-  wsConnected: false,
-  lastInsertedAt: null, // wall clock of the last successful book insert
-  lastAt: null, // observed_at of the newest book row inserted
-  tradesLastAt: null,
-  tradesInsertedAt: null, // wall clock of the last successful fifteen_min_trades_10s insert
-  insertLog: [], // [{ at, book, trades }] for the last-minute counts
-  lastFlushError: null,
-  droppedRows: 0,
-  seqGapReconnects: 0,
-  firstTouchWindows: 0,
-  alerting: false,
-};
-
-function currentPair(nowMs = Date.now()) {
-  const c1 = windowCloseMs(nowMs);
-  return [c1, c1 + WINDOW_MS].map((closeMs) => ({ ...btc15mTicker(closeMs), closeMs }));
-}
-
-const eventOf = (market) => windows.get(market)?.event ?? market.replace(/-[^-]+$/, '');
-
-// ── socket ────────────────────────────────────────────────────────────────────
-
-function send(obj) {
-  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
-}
-
-function scheduleReconnect(reason) {
-  if (stopRequested || reconnectTimer) return;
-  reconnectAttempts += 1;
-  const delay = Math.min(30_000, 500 * 2 ** reconnectAttempts) + Math.floor(Math.random() * 250);
-  console.warn(`[btc15m] reconnecting in ${delay}ms (${reason})`);
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    connect();
-  }, delay);
-}
-
-function teardown() {
-  if (ws) {
-    ws.removeAllListeners();
-    try { ws.close(); } catch { /* ignore */ }
-    ws = null;
-  }
-  stats.wsConnected = false;
-  sids.clear();
-  lastSeq.clear();
-  for (const b of books.values()) b.ready = false;
-}
-
-function connect() {
-  if (stopRequested) return;
-  teardown();
-  const pair = currentPair();
-  windows = new Map(pair.map((w) => [w.market, w]));
-  for (const m of [...books.keys()]) if (!windows.has(m)) books.delete(m);
-  // A reconnect that crosses a boundary drops the old window here, not in roll().
-  for (const [m, st] of [...touchState]) {
-    if (windows.has(m)) continue;
-    if (st.fromOpen) touchBuf.push(...firstTouchRows(st.event, st.ft));
-    touchState.delete(m);
-  }
-  for (const w of pair) if (!books.has(w.market)) books.set(w.market, emptyBook());
-
-  ws = new WebSocket(KALSHI_WS_URL, { headers: authHeaders('GET', KALSHI_WS_PATH) });
-  ws.on('open', () => {
-    reconnectAttempts = 0;
-    stats.wsConnected = true;
-    setFeedStatus(FEED_TAG, { connected: true, lastError: null });
-    send({ id: ++cmdId, cmd: 'subscribe', params: { channels: ['orderbook_delta', 'trade'], market_tickers: [...windows.keys()] } });
-    console.log(`[btc15m] subscribed orderbook_delta+trade on ${[...windows.keys()].join(', ')}`);
-  });
-  ws.on('message', onMessage);
-  ws.on('close', (code, reason) => {
-    stats.wsConnected = false;
-    setFeedStatus(FEED_TAG, { connected: false, lastError: `closed:${code}:${reason?.toString?.() || ''}` });
-    ws = null;
-    scheduleReconnect(`closed ${code}`);
-  });
-  ws.on('error', (err) => {
-    setFeedStatus(FEED_TAG, { lastError: err?.message || String(err) });
-  });
-}
-
-function onMessage(raw) {
-  let m;
-  try {
-    m = JSON.parse(raw.toString());
-  } catch {
-    return;
-  }
-  if (m.type === 'subscribed' && m.msg?.channel) {
-    sids.set(m.msg.channel, m.msg.sid);
-    return;
-  }
-  if (m.type === 'error') {
-    console.warn('[btc15m] error message', JSON.stringify(m).slice(0, 300));
-    setFeedStatus(FEED_TAG, { lastError: JSON.stringify(m).slice(0, 240) });
-    return;
-  }
-  // A gap in a subscription's seq means the local book may be wrong. Rebuild from
-  // fresh snapshots rather than keep sampling a book we can no longer vouch for.
-  if (m.sid != null && m.seq != null) {
-    const prev = lastSeq.get(m.sid);
-    lastSeq.set(m.sid, m.seq);
-    if (prev != null && m.seq !== prev + 1) {
-      stats.seqGapReconnects += 1;
-      console.warn(`[btc15m] seq gap sid=${m.sid} ${prev}→${m.seq}; resubscribing`);
-      teardown();
-      scheduleReconnect('seq gap');
-      return;
-    }
-  }
-  const msg = m.msg;
-  if (!msg) return;
-  if (m.type === 'orderbook_snapshot') {
-    const b = books.get(msg.market_ticker);
-    if (b) applySnapshot(b, msg);
-    recordTick(FEED_TAG);
-  } else if (m.type === 'orderbook_delta') {
-    const b = books.get(msg.market_ticker);
-    if (b?.ready) applyDelta(b, msg);
-    recordTick(FEED_TAG);
-  } else if (m.type === 'trade') {
-    if (!windows.has(msg.market_ticker)) return;
-    const row = tradeRow(msg, eventOf);
-    if (row) tradeBuf.push(row);
-  }
-}
-
-// ── roll each quarter-hour ────────────────────────────────────────────────────
-
-function scheduleRoll() {
-  const now = Date.now();
-  const delay = windowCloseMs(now) - now + ROLL_DELAY_MS;
-  rollTimer = setTimeout(() => {
-    rollTimer = null;
-    try {
-      roll();
-    } catch (err) {
-      console.warn('[btc15m] roll failed', err?.message || err);
-      scheduleReconnect('roll failed');
-    } finally {
-      if (!stopRequested) scheduleRoll();
-    }
-  }, delay);
-}
-
-function roll() {
-  const pair = currentPair();
-  const want = new Set(pair.map((w) => w.market));
-  const drop = [...windows.keys()].filter((m) => !want.has(m));
-  const add = pair.filter((w) => !windows.has(w.market));
-  windows = new Map(pair.map((w) => [w.market, w]));
-  for (const m of drop) {
-    books.delete(m);
-    lastBookBucket.delete(m);
-    forgetLockWindow(m);
-    const st = touchState.get(m);
-    if (st?.fromOpen) touchBuf.push(...firstTouchRows(st.event, st.ft));
-    touchState.delete(m);
-  }
-  for (const w of add) books.set(w.market, emptyBook());
-  if (!ws || sids.size === 0) return; // not connected: connect() subscribes the new pair
-  for (const sid of sids.values()) {
-    if (add.length) send({ id: ++cmdId, cmd: 'update_subscription', params: { sids: [sid], market_tickers: add.map((w) => w.market), action: 'add_markets' } });
-    if (drop.length) send({ id: ++cmdId, cmd: 'update_subscription', params: { sids: [sid], market_tickers: drop, action: 'delete_markets' } });
-  }
-  console.log(`[btc15m] rolled: +${add.map((w) => w.market).join(',')} −${drop.join(',')}`);
-}
-
-// ── sample every second, flush every 15s ──────────────────────────────────────
-
-function sampleOnce() {
-  const observedMs = Math.floor(Date.now() / 1000) * 1000;
-  const spot = getPubSpot1s(observedMs);
-  for (const w of windows.values()) {
-    // Only the live window: the next one is subscribed to pre-warm its book, but it
-    // cannot trade before it opens.
-    if (observedMs < w.closeMs - WINDOW_MS || observedMs >= w.closeMs) continue;
-    const book = books.get(w.market);
-    if (!book?.ready) continue;
-    const tau = w.closeMs - observedMs;
-    // First-touch at 1-second resolution, in memory. `fromOpen` = we saw this window
-    // within 5s of its open; a window joined mid-way never writes a "first" touch.
-    let st = touchState.get(w.market);
-    if (!st) {
-      st = { event: w.event, fromOpen: tau >= WINDOW_MS - 5_000, ft: emptyTouches() };
-      touchState.set(w.market, st);
-    }
-    const top = bookTop(book);
-    updateFirstTouch(st.ft, top, observedMs, tau);
-    // R-AVG-LOCK decision row at each final-minute checkpoint. Never lets a model fault
-    // touch the capture.
-    try {
-      const lock = lockObservation(w, top, observedMs);
-      if (lock) lockBuf.push(lock);
-    } catch (err) {
-      console.warn('[btc15m] lock model failed', err?.message || err);
-    }
-    const bucket = bookBucketToStore(lastBookBucket.get(w.market), observedMs);
-    if (bucket == null) continue;
-    lastBookBucket.set(w.market, bucket);
-    const row = bookRow(w, book, bucket * BOOK_EVERY_MS, spot);
-    if (row) bookBuf.push(row);
-  }
-}
-
-function bound(buf) {
-  if (buf.length <= MAX_BUFFER_ROWS) return buf;
-  stats.droppedRows += buf.length - MAX_BUFFER_ROWS;
-  return buf.slice(buf.length - MAX_BUFFER_ROWS);
-}
-
-async function flush() {
-  if (flushing) return;
-  flushing = true;
-  const book = bookBuf;
-  const { rows: trades, pending } = aggregateTrades(tradeBuf, Date.now());
-  const printsFlushed = tradeBuf.length - pending.length;
-  bookBuf = [];
-  tradeBuf = pending;
-  try {
-    if (book.length) {
-      await insertFifteenMinBookRows(book);
-      stats.lastInsertedAt = Date.now();
-      stats.lastAt = book[book.length - 1].observed_at;
-    }
-    if (tradeRetry.length) {
-      await insertFifteenMinTrades(tradeRetry);
-      tradeRetry = [];
-    }
-    if (trades.length) {
-      await insertFifteenMinTrades(trades);
-      stats.tradesInsertedAt = Date.now();
-      stats.tradesLastAt = trades.reduce((a, r) => (r.bucket_at > a ? r.bucket_at : a), stats.tradesLastAt ?? '');
-    }
-    if (lockBuf.length) {
-      const rows = lockBuf;
-      await insertBtc15mLockObs(rows);
-      lockBuf = lockBuf.slice(rows.length);
-    }
-    if (touchBuf.length) {
-      const rows = touchBuf;
-      await insertFifteenMinFirstTouch(rows);
-      touchBuf = touchBuf.slice(rows.length);
-      stats.firstTouchWindows += new Set(rows.map((r) => r.event_ticker)).size;
-    }
-    stats.insertLog.push({ at: Date.now(), book: book.length, trades: trades.length, prints: printsFlushed });
-    stats.insertLog = stats.insertLog.filter((e) => Date.now() - e.at <= 60_000);
-    stats.lastFlushError = null;
-  } catch (err) {
-    stats.lastFlushError = { at: new Date().toISOString(), message: String(err?.message || err).slice(0, 240) };
-    console.warn('[btc15m] flush failed; retrying next flush', stats.lastFlushError.message);
-    // Keep the rows; every insert is idempotent on its PK, so a retry is safe.
-    // Book rows go back as-is; trade buckets go back as aggregate rows (they can't be
-    // re-split), retried from a side buffer; first-touch rows stay in touchBuf.
-    bookBuf = bound(book.concat(bookBuf));
-    tradeRetry = bound(trades.concat(tradeRetry));
-  } finally {
-    flushing = false;
-  }
-}
-
-// ── watchdog: a healthy socket is not a populated table ───────────────────────
+// ── pure helpers for the recorder (exported for tests) ───────────────────────
 
 /**
  * Which capture tables are stale right now. Pure, so the test can pin it.
@@ -589,109 +313,662 @@ async function flush() {
  * `fifteen_min_trades_1s` were replaced by them on purpose (1s rows were far too many) and are
  * never written — watching them would page forever.
  *   book: no book insert for WATCHDOG_STALE_MS.
- *   tape: book fresh but no tape insert for TAPE_STALE_MS (a dropped `trade` channel leaves the
+ *   tape: book fresh but no tape insert for `tapeStaleMs` (a dropped `trade` channel leaves the
  *         book flowing; a book stall already covers a dead socket or a failing flush).
+ * An insert older than `startedAt` counts from `startedAt`: the metals recorder passes the time
+ * its market last OPENED, so a weekend gap never reads as a stall.
  */
-export function captureStaleTables({ now, startedAt, bookInsertedAt, tapeInsertedAt }) {
+export function captureStaleTables({ now, startedAt, bookInsertedAt, tapeInsertedAt, tapeStaleMs = TAPE_STALE_MS }) {
   if (now - startedAt < WATCHDOG_BOOT_GRACE_MS) return [];
   const out = [];
-  const bookAge = now - (bookInsertedAt ?? startedAt);
+  const since = (t) => (t == null ? startedAt : Math.max(t, startedAt));
+  const bookAge = now - since(bookInsertedAt);
   if (bookAge > WATCHDOG_STALE_MS) out.push({ table: 'fifteen_min_book_5s', ageMs: bookAge });
-  const tapeAge = now - (tapeInsertedAt ?? startedAt);
-  if (bookAge <= WATCHDOG_STALE_MS && tapeAge > TAPE_STALE_MS) out.push({ table: 'fifteen_min_trades_10s', ageMs: tapeAge });
+  const tapeAge = now - since(tapeInsertedAt);
+  if (bookAge <= WATCHDOG_STALE_MS && tapeAge > tapeStaleMs) out.push({ table: 'fifteen_min_trades_10s', ageMs: tapeAge });
   return out;
 }
 
-async function watchdog() {
-  const stale = captureStaleTables({
-    now: Date.now(),
-    startedAt,
-    bookInsertedAt: stats.lastInsertedAt,
-    tapeInsertedAt: stats.tradesInsertedAt,
-  });
-  const key = stale.map((s) => s.table).join(',');
-  if (key && key !== stats.alerting) {
-    stats.alerting = key;
-    const what = stale.map((s) => `${s.table} (${Math.round(s.ageMs / 60_000)} min)`).join(' · ');
-    await postBotLog(
-      `🟥 **KXBTC15M capture stalled** — no rows inserted into ${what}. ` +
-        `wsConnected=${stats.wsConnected} · lastFlushError=${stats.lastFlushError?.message ?? 'none'} · ` +
-        `check https://pmp-ingestion.fly.dev/health → crypto15m.book1s`,
-    ).catch(() => {});
-  } else if (!key && stats.alerting) {
-    stats.alerting = false;
-    await postBotLog('🟩 **KXBTC15M capture recovered** — book and tape rows are inserting again.').catch(() => {});
+/** The windows a recorder wants at `nowMs`: the live and the next one, per series. Each entry
+ *  carries its series and commodity so every row is stamped with the right commodity. */
+export function windowPairs(seriesList, nowMs) {
+  const c1 = windowCloseMs(nowMs);
+  const out = [];
+  for (const { series, commodity } of seriesList) {
+    for (const closeMs of [c1, c1 + WINDOW_MS]) out.push({ ...fifteenMinTicker(series, closeMs), closeMs, series, commodity });
   }
+  return out;
 }
-
-// ── public ────────────────────────────────────────────────────────────────────
 
 /**
- * First touch so far in the LIVE window, per side per limit: { yes: { "15": tauMs, … },
- * no: {…}, from_open }. The cockpit's "what this price has meant" readout uses it to
- * tell a FRESH drop (first touch this minute) from a price that has been there
- * before — the §2.7 distinction. Kalshi book data only; null when not tracked.
+ * Keep only the windows Kalshi has LISTED. `listedBySeries`: series → Set of market tickers, or
+ * null when discovery failed for that series — then keep what is already subscribed and not yet
+ * closed (no new subscriptions on a guess).
  */
-export function getLiveFirstTouch(market) {
-  const st = touchState.get(market);
-  if (!st) return null;
-  const obj = (m) => Object.fromEntries([...m].map(([l, v]) => [String(l), v.tau]));
-  return { from_open: st.fromOpen, yes: obj(st.ft.yes), no: obj(st.ft.no) };
+export function filterListed(pairs, listedBySeries, current = new Map(), nowMs = Date.now()) {
+  return pairs.filter((w) => {
+    const listed = listedBySeries.get(w.series);
+    if (listed) return listed.has(w.market);
+    return current.has(w.market) && w.closeMs > nowMs;
+  });
 }
 
-export function getBook1sHealth() {
-  const now = Date.now();
-  const recent = stats.insertLog.filter((e) => now - e.at <= 60_000);
-  const spot = getPubSpot1s(now);
-  return {
-    enabled: process.env.BTC15M_CAPTURE_ENABLED !== '0',
-    wsConnected: stats.wsConnected,
-    lastAt: stats.lastAt,
-    rowsLastMin: recent.reduce((a, e) => a + e.book, 0),
-    tradesLastAt: stats.tradesLastAt,
-    tradesLastMin: recent.reduce((a, e) => a + e.trades, 0),
-    printsLastMin: recent.reduce((a, e) => a + (e.prints || 0), 0),
-    markets: [...windows.keys()],
-    booksReady: [...books.entries()].filter(([, b]) => b.ready).map(([m]) => m),
-    pubSpot: spot ? { source: spot.source, ageMs: Math.round(spot.ageMs) } : null,
-    buffered: { book: bookBuf.length, prints: tradeBuf.length, tradeRetry: tradeRetry.length },
-    droppedRows: stats.droppedRows,
-    seqGapReconnects: stats.seqGapReconnects,
-    firstTouchWindows: stats.firstTouchWindows,
-    pendingFirstTouch: touchBuf.length,
-    lock: { ...lockHealth(), pending: lockBuf.length },
-    lastFlushError: stats.lastFlushError,
-    alerting: stats.alerting,
-    // P4 theory check: if p99 event-loop lag in weekday 10–16 ET is > 1s, the real fix
-    // is moving this feed off the options process. Last full minute + the current one.
-    eventLoopLagMsP99: loopLagLastMinP99,
-    eventLoopLagMsP99Now: loopLag ? Math.round(loopLag.percentile(99) / 1e6) : null,
-  };
+/** Does any of these windows cover `nowMs` (open ≤ now < close)? */
+export function anyLiveWindow(windowList, nowMs) {
+  for (const w of windowList) if (nowMs >= w.closeMs - WINDOW_MS && nowMs < w.closeMs) return true;
+  return false;
 }
 
-export function startKalshiBtc15m() {
-  if (process.env.BTC15M_CAPTURE_ENABLED === '0') {
-    console.log('[btc15m] capture disabled via BTC15M_CAPTURE_ENABLED=0');
-    return;
+/** Top of book in whole CENTS (metals-15m priceCents rounding), or null when the socket is down
+ *  or the book is not ready/empty — the engine then falls back to REST. */
+export function liveTopCents(book, connected) {
+  if (!connected || !book?.ready) return null;
+  const top = bookTop(book);
+  const c = (d) => (d != null && d > 0 && d < 1 ? Math.round(d * 100) : null);
+  const yesBid = c(top.yesBid);
+  const yesAsk = c(top.yesAsk);
+  if (yesBid == null && yesAsk == null) return null;
+  return { yesBid, yesAsk, bidSize: top.bidSize, askSize: top.askSize };
+}
+
+const KALSHI_API_BASE = process.env.KALSHI_API_BASE || 'https://api.elections.kalshi.com/trade-api/v2';
+/** Listed-only recorders re-check listings this often while they hold fewer windows than wanted. */
+const LISTING_REFRESH_MS = 60_000;
+
+/** Market tickers listed for `series` closing in the next 40 min — the metals engine's own
+ *  discovery shape (never `status=open&limit=200`). */
+async function fetchListedTickers(series, nowMs, timeoutMs = 10_000) {
+  const nowS = Math.floor(nowMs / 1000);
+  const url =
+    `${KALSHI_API_BASE}/markets?series_ticker=${encodeURIComponent(series)}` +
+    `&min_close_ts=${nowS}&max_close_ts=${nowS + 2400}&limit=20`;
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: ctrl.signal, headers: { 'User-Agent': 'pmp-ingestion/1.0' } });
+    if (!res.ok) throw new Error(`kalshi ${series} HTTP ${res.status}`);
+    const json = await res.json();
+    return new Set((Array.isArray(json?.markets) ? json.markets : []).map((m) => m?.ticker).filter(Boolean));
+  } finally {
+    clearTimeout(t);
   }
-  stopRequested = false;
-  setFeedStatus(FEED_TAG, { connected: false, lastError: 'starting' });
-  connect();
-  scheduleRoll();
-  if (!loopLag) { loopLag = monitorEventLoopDelay({ resolution: 20 }); loopLag.enable(); }
-  sampleTimer = setInterval(sampleOnce, 1000);
-  flushTimer = setInterval(() => { flush(); }, FLUSH_MS);
-  watchdogTimer = setInterval(() => {
-    if (loopLag) { loopLagLastMinP99 = Math.round(loopLag.percentile(99) / 1e6); loopLag.reset(); }
-    watchdog();
-  }, 60_000);
 }
 
-export function stopKalshiBtc15m() {
-  stopRequested = true;
-  for (const t of [sampleTimer, flushTimer, watchdogTimer]) if (t) clearInterval(t);
-  if (rollTimer) clearTimeout(rollTimer);
-  if (reconnectTimer) clearTimeout(reconnectTimer);
-  sampleTimer = flushTimer = watchdogTimer = rollTimer = reconnectTimer = null;
-  teardown();
+// ── the recorder ──────────────────────────────────────────────────────────────
+
+/**
+ * One independent recorder (socket, roll, sampler, buffers, flush, watchdog).
+ *   name         log prefix ('btc15m')
+ *   feedTag      /health feed key
+ *   seriesList   [{ series, commodity }]
+ *   killSwitch   env var that disables it when '0'
+ *   spotAt       (observedMs) → public spot or null (pub_spot* columns)
+ *   lock         run the R-AVG-LOCK sampler (bitcoin only)
+ *   listedOnly   subscribe only what REST says is listed; close the socket when nothing is
+ *   tapeStaleMs  watchdog tape threshold
+ *   label        name in #bot-logs alerts
+ *   healthPath   where /health shows this recorder (for the alert text)
+ */
+export function createFifteenMinCapture({
+  name,
+  feedTag,
+  seriesList,
+  killSwitch,
+  spotAt = () => null,
+  lock = false,
+  listedOnly = false,
+  trackLoopLag = false,
+  tapeStaleMs = TAPE_STALE_MS,
+  label,
+  healthPath,
+  fetchListed = fetchListedTickers,
+}) {
+  const tag = `[${name}]`;
+  const enabled = () => process.env[killSwitch] !== '0';
+
+  let ws = null;
+  let stopRequested = false;
+  let connecting = false;
+  let reconnectTimer = null;
+  let reconnectAttempts = 0;
+  let sampleTimer = null;
+  let flushTimer = null;
+  let rollTimer = null;
+  let watchdogTimer = null;
+  let refreshTimer = null;
+  let cmdId = 100;
+  const startedAt = Date.now();
+  /** Watchdog anchor: always the boot for an always-on series; for listed-only recorders, the
+   *  moment a window last became live (null while nothing is live = nothing to watch). */
+  let liveSince = listedOnly ? null : startedAt;
+
+  /** market_ticker → { market, event, closeMs, series, commodity } for the subscribed set. */
+  let windows = new Map();
+  const books = new Map(); // market_ticker → book
+  const sids = new Map(); // channel → sid
+  const lastSeq = new Map(); // sid → seq
+
+  let bookBuf = [];
+  let tradeBuf = []; // raw prints, aggregated at flush
+  let tradeRetry = []; // aggregated rows from a failed flush
+  let touchBuf = []; // first-touch rows for windows that have rolled off
+  let lockBuf = []; // R-AVG-LOCK decision rows (≤ 5 per window)
+  /** market_ticker → { event, fromOpen, ft } for the live window's first-touch tracking. */
+  const touchState = new Map();
+  /** market → last 5s book bucket stored (bookBucketToStore). */
+  const lastBookBucket = new Map();
+  /** Event-loop delay histogram (perf_hooks), reset every minute by the watchdog tick. */
+  let loopLag = null;
+  let loopLagLastMinP99 = null;
+  let flushing = false;
+
+  const stats = {
+    wsConnected: false,
+    idle: false, // listed-only: nothing listed, socket closed on purpose
+    lastListingError: null,
+    lastInsertedAt: null, // wall clock of the last successful book insert
+    lastAt: null, // observed_at of the newest book row inserted
+    tradesLastAt: null,
+    tradesInsertedAt: null, // wall clock of the last successful fifteen_min_trades_10s insert
+    insertLog: [], // [{ at, book, trades }] for the last-minute counts
+    lastFlushError: null,
+    droppedRows: 0,
+    seqGapReconnects: 0,
+    firstTouchWindows: 0,
+    alerting: false,
+  };
+
+  const eventOf = (market) => windows.get(market)?.event ?? market.replace(/-[^-]+$/, '');
+
+  async function resolvePairs(nowMs = Date.now()) {
+    const pairs = windowPairs(seriesList, nowMs);
+    if (!listedOnly) return pairs;
+    const listedBySeries = new Map();
+    await Promise.all(
+      seriesList.map(async ({ series }) => {
+        try {
+          listedBySeries.set(series, await fetchListed(series, nowMs));
+        } catch (err) {
+          listedBySeries.set(series, null);
+          stats.lastListingError = { at: new Date().toISOString(), series, message: String(err?.message || err).slice(0, 200) };
+          console.warn(`${tag} listing check failed for ${series}: ${stats.lastListingError.message}`);
+        }
+      }),
+    );
+    return filterListed(pairs, listedBySeries, windows, nowMs);
+  }
+
+  // ── socket ──────────────────────────────────────────────────────────────────
+
+  function send(obj) {
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+  }
+
+  function scheduleReconnect(reason) {
+    if (stopRequested || reconnectTimer) return;
+    reconnectAttempts += 1;
+    const delay = Math.min(30_000, 500 * 2 ** reconnectAttempts) + Math.floor(Math.random() * 250);
+    console.warn(`${tag} reconnecting in ${delay}ms (${reason})`);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, delay);
+  }
+
+  function teardown() {
+    if (ws) {
+      ws.removeAllListeners();
+      try { ws.close(); } catch { /* ignore */ }
+      ws = null;
+    }
+    stats.wsConnected = false;
+    sids.clear();
+    lastSeq.clear();
+    for (const b of books.values()) b.ready = false;
+  }
+
+  function goIdle() {
+    if (!stats.idle) console.log(`${tag} nothing listed — socket closed until a window is listed`);
+    stats.idle = true;
+    setFeedStatus(feedTag, { connected: false, lastError: 'idle: no window listed' });
+  }
+
+  async function connect() {
+    if (stopRequested || connecting) return;
+    connecting = true;
+    try {
+      teardown();
+      const pair = listedOnly ? await resolvePairs() : windowPairs(seriesList, Date.now());
+      if (stopRequested) return;
+      windows = new Map(pair.map((w) => [w.market, w]));
+      for (const m of [...books.keys()]) if (!windows.has(m)) books.delete(m);
+      // A reconnect that crosses a boundary drops the old window here, not in roll().
+      for (const [m, st] of [...touchState]) {
+        if (windows.has(m)) continue;
+        if (st.fromOpen) touchBuf.push(...firstTouchRows(st.event, st.ft));
+        touchState.delete(m);
+      }
+      for (const w of pair) if (!books.has(w.market)) books.set(w.market, emptyBook());
+      // Never subscribe an empty list: with no market_tickers a channel means EVERY market.
+      if (windows.size === 0) {
+        goIdle();
+        return;
+      }
+      stats.idle = false;
+
+      ws = new WebSocket(KALSHI_WS_URL, { headers: authHeaders('GET', KALSHI_WS_PATH) });
+      ws.on('open', () => {
+        reconnectAttempts = 0;
+        stats.wsConnected = true;
+        setFeedStatus(feedTag, { connected: true, lastError: null });
+        if (windows.size === 0) {
+          teardown();
+          goIdle();
+          return;
+        }
+        send({ id: ++cmdId, cmd: 'subscribe', params: { channels: ['orderbook_delta', 'trade'], market_tickers: [...windows.keys()] } });
+        console.log(`${tag} subscribed orderbook_delta+trade on ${[...windows.keys()].join(', ')}`);
+      });
+      ws.on('message', onMessage);
+      ws.on('close', (code, reason) => {
+        stats.wsConnected = false;
+        setFeedStatus(feedTag, { connected: false, lastError: `closed:${code}:${reason?.toString?.() || ''}` });
+        ws = null;
+        scheduleReconnect(`closed ${code}`);
+      });
+      ws.on('error', (err) => {
+        setFeedStatus(feedTag, { lastError: err?.message || String(err) });
+      });
+    } finally {
+      connecting = false;
+    }
+  }
+
+  function onMessage(raw) {
+    let m;
+    try {
+      m = JSON.parse(raw.toString());
+    } catch {
+      return;
+    }
+    if (m.type === 'subscribed' && m.msg?.channel) {
+      sids.set(m.msg.channel, m.msg.sid);
+      return;
+    }
+    if (m.type === 'error') {
+      console.warn(`${tag} error message`, JSON.stringify(m).slice(0, 300));
+      setFeedStatus(feedTag, { lastError: JSON.stringify(m).slice(0, 240) });
+      return;
+    }
+    // A gap in a subscription's seq means the local book may be wrong. Rebuild from
+    // fresh snapshots rather than keep sampling a book we can no longer vouch for.
+    if (m.sid != null && m.seq != null) {
+      const prev = lastSeq.get(m.sid);
+      lastSeq.set(m.sid, m.seq);
+      if (prev != null && m.seq !== prev + 1) {
+        stats.seqGapReconnects += 1;
+        console.warn(`${tag} seq gap sid=${m.sid} ${prev}→${m.seq}; resubscribing`);
+        teardown();
+        scheduleReconnect('seq gap');
+        return;
+      }
+    }
+    const msg = m.msg;
+    if (!msg) return;
+    if (m.type === 'orderbook_snapshot') {
+      const b = books.get(msg.market_ticker);
+      if (b) applySnapshot(b, msg);
+      recordTick(feedTag);
+    } else if (m.type === 'orderbook_delta') {
+      const b = books.get(msg.market_ticker);
+      if (b?.ready) applyDelta(b, msg);
+      recordTick(feedTag);
+    } else if (m.type === 'trade') {
+      const w = windows.get(msg.market_ticker);
+      if (!w) return;
+      const row = tradeRow(msg, eventOf, w.commodity ?? COMMODITY);
+      if (row) tradeBuf.push(row);
+    }
+  }
+
+  // ── roll each quarter-hour ──────────────────────────────────────────────────
+
+  function scheduleRoll() {
+    const now = Date.now();
+    const delay = windowCloseMs(now) - now + ROLL_DELAY_MS;
+    rollTimer = setTimeout(() => {
+      rollTimer = null;
+      const done = () => {
+        if (!stopRequested) scheduleRoll();
+      };
+      try {
+        if (listedOnly) {
+          reconcile()
+            .catch((err) => console.warn(`${tag} roll failed`, err?.message || err))
+            .finally(done);
+          return;
+        }
+        roll(windowPairs(seriesList, Date.now()));
+      } catch (err) {
+        console.warn(`${tag} roll failed`, err?.message || err);
+        scheduleReconnect('roll failed');
+      }
+      done();
+    }, delay);
+  }
+
+  /** Move the subscription to `pair`. Returns false when the caller must (re)connect instead. */
+  function roll(pair) {
+    const want = new Set(pair.map((w) => w.market));
+    const drop = [...windows.keys()].filter((m) => !want.has(m));
+    const add = pair.filter((w) => !windows.has(w.market));
+    windows = new Map(pair.map((w) => [w.market, w]));
+    for (const m of drop) {
+      books.delete(m);
+      lastBookBucket.delete(m);
+      if (lock) forgetLockWindow(m);
+      const st = touchState.get(m);
+      if (st?.fromOpen) touchBuf.push(...firstTouchRows(st.event, st.ft));
+      touchState.delete(m);
+    }
+    for (const w of add) books.set(w.market, emptyBook());
+    if (!ws || sids.size === 0) return; // not connected: connect() subscribes the new pair
+    for (const sid of sids.values()) {
+      // add before delete, so a subscription is never left holding nothing
+      if (add.length) send({ id: ++cmdId, cmd: 'update_subscription', params: { sids: [sid], market_tickers: add.map((w) => w.market), action: 'add_markets' } });
+      if (drop.length) send({ id: ++cmdId, cmd: 'update_subscription', params: { sids: [sid], market_tickers: drop, action: 'delete_markets' } });
+    }
+    if (add.length || drop.length) console.log(`${tag} rolled: +${add.map((w) => w.market).join(',')} −${drop.join(',')}`);
+  }
+
+  /** Listed-only roll: resolve listings, then roll, go idle, or connect. */
+  async function reconcile() {
+    const pair = await resolvePairs();
+    if (stopRequested) return;
+    if (pair.length === 0) {
+      // Close first, so roll() sends nothing (a subscription is never emptied), then roll
+      // to flush first-touch rows for what rolled off.
+      if (ws) teardown();
+      roll(pair);
+      goIdle();
+      return;
+    }
+    if (!ws) {
+      roll(pair);
+      stats.idle = false;
+      if (!reconnectTimer) connect();
+      return;
+    }
+    roll(pair);
+  }
+
+  // ── sample every second, flush every 15s ────────────────────────────────────
+
+  function sampleOnce() {
+    const observedMs = Math.floor(Date.now() / 1000) * 1000;
+    if (listedOnly) {
+      const live = anyLiveWindow(windows.values(), observedMs);
+      if (live && liveSince == null) liveSince = observedMs;
+      else if (!live) liveSince = null;
+    }
+    const spot = spotAt(observedMs);
+    for (const w of windows.values()) {
+      // Only the live window: the next one is subscribed to pre-warm its book, but it
+      // cannot trade before it opens.
+      if (observedMs < w.closeMs - WINDOW_MS || observedMs >= w.closeMs) continue;
+      const book = books.get(w.market);
+      if (!book?.ready) continue;
+      const tau = w.closeMs - observedMs;
+      // First-touch at 1-second resolution, in memory. `fromOpen` = we saw this window
+      // within 5s of its open; a window joined mid-way never writes a "first" touch.
+      let st = touchState.get(w.market);
+      if (!st) {
+        st = { event: w.event, fromOpen: tau >= WINDOW_MS - 5_000, ft: emptyTouches() };
+        touchState.set(w.market, st);
+      }
+      const top = bookTop(book);
+      updateFirstTouch(st.ft, top, observedMs, tau);
+      // R-AVG-LOCK decision row at each final-minute checkpoint. Never lets a model fault
+      // touch the capture.
+      if (lock) {
+        try {
+          const lk = lockObservation(w, top, observedMs);
+          if (lk) lockBuf.push(lk);
+        } catch (err) {
+          console.warn(`${tag} lock model failed`, err?.message || err);
+        }
+      }
+      const bucket = bookBucketToStore(lastBookBucket.get(w.market), observedMs);
+      if (bucket == null) continue;
+      lastBookBucket.set(w.market, bucket);
+      const row = bookRow(w, book, bucket * BOOK_EVERY_MS, spot);
+      if (row) bookBuf.push(row);
+    }
+  }
+
+  function bound(buf) {
+    if (buf.length <= MAX_BUFFER_ROWS) return buf;
+    stats.droppedRows += buf.length - MAX_BUFFER_ROWS;
+    return buf.slice(buf.length - MAX_BUFFER_ROWS);
+  }
+
+  async function flush() {
+    if (flushing) return;
+    flushing = true;
+    const book = bookBuf;
+    const { rows: trades, pending } = aggregateTrades(tradeBuf, Date.now());
+    const printsFlushed = tradeBuf.length - pending.length;
+    bookBuf = [];
+    tradeBuf = pending;
+    try {
+      if (book.length) {
+        await insertFifteenMinBookRows(book);
+        stats.lastInsertedAt = Date.now();
+        stats.lastAt = book[book.length - 1].observed_at;
+      }
+      if (tradeRetry.length) {
+        await insertFifteenMinTrades(tradeRetry);
+        tradeRetry = [];
+      }
+      if (trades.length) {
+        await insertFifteenMinTrades(trades);
+        stats.tradesInsertedAt = Date.now();
+        stats.tradesLastAt = trades.reduce((a, r) => (r.bucket_at > a ? r.bucket_at : a), stats.tradesLastAt ?? '');
+      }
+      if (lockBuf.length) {
+        const rows = lockBuf;
+        await insertBtc15mLockObs(rows);
+        lockBuf = lockBuf.slice(rows.length);
+      }
+      if (touchBuf.length) {
+        const rows = touchBuf;
+        await insertFifteenMinFirstTouch(rows);
+        touchBuf = touchBuf.slice(rows.length);
+        stats.firstTouchWindows += new Set(rows.map((r) => r.event_ticker)).size;
+      }
+      stats.insertLog.push({ at: Date.now(), book: book.length, trades: trades.length, prints: printsFlushed });
+      stats.insertLog = stats.insertLog.filter((e) => Date.now() - e.at <= 60_000);
+      stats.lastFlushError = null;
+    } catch (err) {
+      stats.lastFlushError = { at: new Date().toISOString(), message: String(err?.message || err).slice(0, 240) };
+      console.warn(`${tag} flush failed; retrying next flush`, stats.lastFlushError.message);
+      // Keep the rows; every insert is idempotent on its PK, so a retry is safe.
+      // Book rows go back as-is; trade buckets go back as aggregate rows (they can't be
+      // re-split), retried from a side buffer; first-touch rows stay in touchBuf.
+      bookBuf = bound(book.concat(bookBuf));
+      tradeRetry = bound(trades.concat(tradeRetry));
+    } finally {
+      flushing = false;
+    }
+  }
+
+  // ── watchdog: a healthy socket is not a populated table ─────────────────────
+
+  async function watchdog() {
+    // Listed-only: nothing live = nothing to watch (a weekend is not a stall).
+    const stale =
+      liveSince == null
+        ? []
+        : captureStaleTables({
+            now: Date.now(),
+            startedAt: liveSince,
+            bookInsertedAt: stats.lastInsertedAt,
+            tapeInsertedAt: stats.tradesInsertedAt,
+            tapeStaleMs,
+          });
+    const key = stale.map((s) => s.table).join(',');
+    if (key && key !== stats.alerting) {
+      stats.alerting = key;
+      const what = stale.map((s) => `${s.table} (${Math.round(s.ageMs / 60_000)} min)`).join(' · ');
+      await postBotLog(
+        `🟥 **${label} capture stalled** — no rows inserted into ${what}. ` +
+          `wsConnected=${stats.wsConnected} · lastFlushError=${stats.lastFlushError?.message ?? 'none'} · ` +
+          `check https://pmp-ingestion.fly.dev/health → ${healthPath}`,
+      ).catch(() => {});
+    } else if (!key && stats.alerting && liveSince != null) {
+      stats.alerting = false;
+      await postBotLog(`🟩 **${label} capture recovered** — book and tape rows are inserting again.`).catch(() => {});
+    }
+  }
+
+  // ── public ──────────────────────────────────────────────────────────────────
+
+  /**
+   * First touch so far in the LIVE window, per side per limit: { yes: { "15": tauMs, … },
+   * no: {…}, from_open }. The cockpit's "what this price has meant" readout uses it to
+   * tell a FRESH drop (first touch this minute) from a price that has been there
+   * before — the §2.7 distinction. Kalshi book data only; null when not tracked.
+   */
+  function getLiveFirstTouch(market) {
+    const st = touchState.get(market);
+    if (!st) return null;
+    const obj = (m) => Object.fromEntries([...m].map(([l, v]) => [String(l), v.tau]));
+    return { from_open: st.fromOpen, yes: obj(st.ft.yes), no: obj(st.ft.no) };
+  }
+
+  /** Live top of book in cents for a subscribed market, or null (socket down / book not ready). */
+  function getLiveTop(market) {
+    return liveTopCents(books.get(market), stats.wsConnected);
+  }
+
+  function getHealth() {
+    const now = Date.now();
+    const recent = stats.insertLog.filter((e) => now - e.at <= 60_000);
+    const spot = spotAt(now);
+    return {
+      enabled: enabled(),
+      series: seriesList.map((s) => s.series),
+      wsConnected: stats.wsConnected,
+      ...(listedOnly ? { idle: stats.idle, liveSince: liveSince ? new Date(liveSince).toISOString() : null, lastListingError: stats.lastListingError } : {}),
+      lastAt: stats.lastAt,
+      rowsLastMin: recent.reduce((a, e) => a + e.book, 0),
+      tradesLastAt: stats.tradesLastAt,
+      tradesLastMin: recent.reduce((a, e) => a + e.trades, 0),
+      printsLastMin: recent.reduce((a, e) => a + (e.prints || 0), 0),
+      markets: [...windows.keys()],
+      booksReady: [...books.entries()].filter(([, b]) => b.ready).map(([m]) => m),
+      pubSpot: spot ? { source: spot.source, ageMs: Math.round(spot.ageMs) } : null,
+      buffered: { book: bookBuf.length, prints: tradeBuf.length, tradeRetry: tradeRetry.length },
+      droppedRows: stats.droppedRows,
+      seqGapReconnects: stats.seqGapReconnects,
+      firstTouchWindows: stats.firstTouchWindows,
+      pendingFirstTouch: touchBuf.length,
+      ...(lock ? { lock: { ...lockHealth(), pending: lockBuf.length } } : {}),
+      lastFlushError: stats.lastFlushError,
+      alerting: stats.alerting,
+      // P4 theory check: if p99 event-loop lag in weekday 10–16 ET is > 1s, the real fix
+      // is moving this feed off the options process. Last full minute + the current one.
+      ...(trackLoopLag
+        ? {
+            eventLoopLagMsP99: loopLagLastMinP99,
+            eventLoopLagMsP99Now: loopLag ? Math.round(loopLag.percentile(99) / 1e6) : null,
+          }
+        : {}),
+    };
+  }
+
+  function start() {
+    if (!enabled()) {
+      console.log(`${tag} capture disabled via ${killSwitch}=0`);
+      return;
+    }
+    stopRequested = false;
+    setFeedStatus(feedTag, { connected: false, lastError: 'starting' });
+    connect();
+    scheduleRoll();
+    if (trackLoopLag && !loopLag) { loopLag = monitorEventLoopDelay({ resolution: 20 }); loopLag.enable(); }
+    sampleTimer = setInterval(sampleOnce, 1000);
+    flushTimer = setInterval(() => { flush(); }, FLUSH_MS);
+    watchdogTimer = setInterval(() => {
+      if (loopLag) { loopLagLastMinP99 = Math.round(loopLag.percentile(99) / 1e6); loopLag.reset(); }
+      watchdog();
+    }, 60_000);
+    // Listed-only: pick up a window listed after the last roll (the next one is usually listed
+    // ~45 min ahead, so this only fires around the daily break and the weekend).
+    if (listedOnly) {
+      refreshTimer = setInterval(() => {
+        if (windows.size < seriesList.length * 2 && !connecting) {
+          reconcile().catch((err) => console.warn(`${tag} listing refresh failed`, err?.message || err));
+        }
+      }, LISTING_REFRESH_MS);
+    }
+  }
+
+  function stop() {
+    stopRequested = true;
+    for (const t of [sampleTimer, flushTimer, watchdogTimer, refreshTimer]) if (t) clearInterval(t);
+    if (rollTimer) clearTimeout(rollTimer);
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    sampleTimer = flushTimer = watchdogTimer = refreshTimer = rollTimer = reconnectTimer = null;
+    teardown();
+  }
+
+  return { start, stop, getHealth, getLiveFirstTouch, getLiveTop };
 }
+
+// ── the two recorders ─────────────────────────────────────────────────────────
+
+const btc = createFifteenMinCapture({
+  name: 'btc15m',
+  feedTag: FEED_TAG,
+  seriesList: [{ series: SERIES, commodity: COMMODITY }],
+  killSwitch: 'BTC15M_CAPTURE_ENABLED',
+  spotAt: (ms) => getPubSpot1s(ms),
+  lock: true,
+  trackLoopLag: true,
+  label: 'KXBTC15M',
+  healthPath: 'crypto15m.book1s',
+});
+
+export const getLiveFirstTouch = btc.getLiveFirstTouch;
+export const getBook1sHealth = btc.getHealth;
+export const startKalshiBtc15m = btc.start;
+export const stopKalshiBtc15m = btc.stop;
+
+/** KXGOLD15M + KXSILVER15M (commodity keys match fifteen_min_settles and the shadow ticks). */
+export const METALS_CAPTURE_SERIES = [
+  { series: 'KXGOLD15M', commodity: 'gold' },
+  { series: 'KXSILVER15M', commodity: 'silver' },
+];
+export const METALS_CAPTURE_FEED_TAG = 'kalshi_metals15m';
+
+const metals = createFifteenMinCapture({
+  name: 'metals15m-capture',
+  feedTag: METALS_CAPTURE_FEED_TAG,
+  seriesList: METALS_CAPTURE_SERIES,
+  killSwitch: 'METALS15M_CAPTURE_ENABLED',
+  // pub_spot* stay NULL: the engine's vendor quote never goes in a table (Benny 2026-09-23).
+  spotAt: () => null,
+  listedOnly: true,
+  // Silver can trade nothing for a long stretch at 3 AM ET; only a 2 h silence while the book
+  // flows reads as a dropped `trade` channel.
+  tapeStaleMs: 2 * 3600_000,
+  label: 'KXGOLD15M/KXSILVER15M',
+  healthPath: 'metals15mCapture',
+});
+
+export const startMetals15mCapture = metals.start;
+export const stopMetals15mCapture = metals.stop;
+export const getMetals15mCaptureHealth = metals.getHealth;
+/** Live top of book (cents) for a gold/silver market from the capture socket, or null. */
+export const getMetalsLiveTop = metals.getLiveTop;

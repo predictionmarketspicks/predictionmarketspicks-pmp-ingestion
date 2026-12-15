@@ -4,9 +4,8 @@
 // Only the catalogue call below still uses Hermes, because /v2/price_feeds
 // remains open and it fails safe (a failed refresh keeps the committed table).
 //
-// 10s cadence is plenty: Pyth itself updates the on-chain price every ~400ms,
-// and Kalshi settles on a snapshot at 5pm ET Friday. Our edge math doesn't
-// need sub-second spot.
+// 10s cadence (5s for gold/silver since 2026-12-14 — see FAST_POLL_SYMBOLS): the
+// 15-minute boards want the freshest quote; the vol sampler stays on a 10s grid.
 
 import { setFeedStatus, recordTick } from '../observability/health.js';
 import { fetchPythnetPrice } from './pythnet.js';
@@ -32,6 +31,34 @@ const SHORT_HORIZON_COMMODITY = {
 
 const HERMES_BASE = process.env.PYTH_HERMES_BASE || 'https://hermes.pyth.network';
 const POLL_INTERVAL_MS = 10_000;
+/**
+ * Gold and silver poll every 5 s (GOLD_EDGE_15M_A_PLUS B1 / SILVER U2, 2026-12-14): the
+ * 15-minute boards price off the freshest quote, and a 10 s poll left it up to 10 s old
+ * before the engine even read it. Everything else stays at 10 s.
+ */
+const FAST_POLL_INTERVAL_MS = Number(process.env.PYTH_FAST_POLL_MS || 5_000);
+const FAST_POLL_SYMBOLS = new Set(['XAU/USD', 'XAG/USD']);
+/**
+ * ⛔ THE VOLATILITY SAMPLER KEEPS ITS 10 s GRID. short-horizon-vol annualizes from the
+ * median sample spacing and its clamps, MIN_TICKS_FOR_RV (30 ≈ 5 min) and buffer
+ * capacity (600 ≈ 100 min) were all sized for ~10 s. Feeding it every 5 s print would
+ * silently change sigma (microstructure noise grows as spacing shrinks) and halve the
+ * lookback the buffer holds. So the faster poll updates the PRICE only; a print enters
+ * the vol buffer when it is at least VOL_GRID_MS − 500 ms after the last one recorded.
+ */
+const VOL_GRID_MS = 10_000;
+
+export function pollIntervalMs(symbol) {
+  return FAST_POLL_SYMBOLS.has(symbol) ? FAST_POLL_INTERVAL_MS : POLL_INTERVAL_MS;
+}
+
+/** Pure: does a print at `tsMs` go into the vol buffer, given the last one recorded? */
+export function shouldSampleVol(lastSampledMs, tsMs, gridMs = VOL_GRID_MS) {
+  if (!Number.isFinite(tsMs)) return false;
+  if (lastSampledMs == null) return true;
+  return tsMs - lastSampledMs >= gridMs - 500;
+}
+const lastVolSampleMs = new Map(); // commodity → publishTimeMs of the last vol sample
 
 // Verified via https://hermes.pyth.network/v2/price_feeds — the IDs Kalshi
 // names in its series settlement_sources for the silver/gold weeklies, plus
@@ -291,7 +318,11 @@ async function pollOnce(symbol) {
     const commodity = SHORT_HORIZON_COMMODITY[symbol];
     // rawPrice when the source carries one (the WTI proxy's pre-basis read), so a
     // basis step is never recorded as a price move.
-    if (commodity) recordPriceTick(commodity, px.rawPrice ?? px.price, px.publishTimeMs);
+    // On the 10 s grid regardless of poll speed (see VOL_GRID_MS).
+    if (commodity && shouldSampleVol(lastVolSampleMs.get(commodity), px.publishTimeMs)) {
+      lastVolSampleMs.set(commodity, px.publishTimeMs);
+      recordPriceTick(commodity, px.rawPrice ?? px.price, px.publishTimeMs);
+    }
     setFeedStatus(key, { connected: true, lastError: null });
   } catch (err) {
     setFeedStatus(key, {
@@ -335,7 +366,7 @@ function schedule(symbol) {
   const t = setTimeout(async () => {
     await pollOnce(symbol);
     schedule(symbol);
-  }, POLL_INTERVAL_MS);
+  }, pollIntervalMs(symbol));
   timers.set(symbol, t);
 }
 

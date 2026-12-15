@@ -77,10 +77,27 @@ const KALSHI_API_BASE =
 // commodity engines' EXPIRATION_BURST_WINDOW_MS pattern is deliberately NOT
 // used here — there is nothing to burst toward.
 const ACTIVE_INTERVAL_MS = Number(process.env.METALS_15M_INTERVAL_MS || 15_000);
+// Gold runs on its OWN 5 s timer (GOLD_EDGE_15M_A_PLUS B1, 2026-12-14). Each metal
+// has its own timer now, so a slow Kalshi call for one never delays the others.
+const GOLD_INTERVAL_MS = Number(process.env.METALS_15M_GOLD_INTERVAL_MS || 5_000);
 // When nothing is listed (weekends / holidays) back off hard. Metals hours are
 // Kalshi's call, not NYSE's, so we re-check on this timer rather than guessing
 // a calendar.
 const IDLE_INTERVAL_MS = Number(process.env.METALS_15M_IDLE_INTERVAL_MS || 5 * 60_000);
+// SILVER U2(b), 2026-12-14: a failed run used to fall back to IDLE_INTERVAL_MS (5 min)
+// — a single Kalshi 429 or timeout blanked the board for a third of a window. It now
+// retries in 15 s, and the engine never idles while a window is open or one opens
+// within PRE_OPEN_WINDOW_MS (fetchWindows lists 40 min of closes, so a window opening
+// inside 20 min is always visible to this check).
+const RETRY_INTERVAL_MS = Number(process.env.METALS_15M_RETRY_MS || 15_000);
+const PRE_OPEN_WINDOW_MS = 20 * 60_000;
+// Observations (fifteen_min_shadow_ticks) and settle captures keep the 15 s cadence
+// they always had, whatever the metal's tick: B1 speeds up the payload only. The
+// 1 s slack absorbs timer jitter so a 15 s metal never skips every other tick.
+const CAPTURE_EVERY_MS = 15_000;
+const CAPTURE_SLACK_MS = 1_000;
+// U2(a): tick counts by quality, logged once an hour per metal.
+const QUALITY_LOG_EVERY_MS = 60 * 60_000;
 
 const ENABLED = process.env.METALS_15M_ENABLED !== '0';
 
@@ -116,6 +133,7 @@ export const METALS = {
     slug: 'gold-edge-15m',
     pythSymbol: 'XAU/USD',
     label: 'Gold',
+    activeIntervalMs: GOLD_INTERVAL_MS,
   },
   silver: {
     commodity: 'silver',
@@ -123,6 +141,7 @@ export const METALS = {
     slug: 'silver-edge-15m',
     pythSymbol: 'XAG/USD',
     label: 'Silver',
+    activeIntervalMs: ACTIVE_INTERVAL_MS,
   },
   // WTI asks for the proxy's LOGICAL symbol, never a contract id or a vendor
   // symbol: src/feeds/wti-proxy.js owns the source AND the roll (it measures the
@@ -138,6 +157,7 @@ export const METALS = {
     slug: 'wti-edge-15m',
     pythSymbol: WTI_PROXY_SYMBOL,
     label: 'WTI',
+    activeIntervalMs: ACTIVE_INTERVAL_MS,
   },
 };
 
@@ -154,10 +174,84 @@ const state = {
   lastErrorAt: null,
   lastError: null,
   lastSweepAt: null,
-  timer: null,
+  timer: null, // legacy single timer (unused since per-metal timers; kept for stop())
+  timers: {}, // commodity → timeout
   sweepTimer: null,
   perMetal: {},
+  // U2(a): { [commodity]: { ticks, obs, [quality]: n } } for the current hour, and the
+  // last completed hour's copy for /health.
+  quality: {},
+  qualityLastHour: null,
+  qualitySince: Date.now(),
+  lastCaptureAt: {}, // commodity → ms of the last observation write
+  lastSettleCaptureAt: {}, // commodity → ms of the last settle-spot capture
+  signalSent: {}, // commodity → market ticker whose signal capture already landed
 };
+
+// ── loop timing (pure, exported for tests) ───────────────────────────────────
+
+/**
+ * How long until a metal's next run. `outcome` is what the run just saw:
+ *   'active'  — a window is open            → the metal's active interval
+ *   'between' / 'closed' — nothing open     → active interval if the next listed
+ *               window opens within PRE_OPEN_WINDOW_MS, else idle (never sleeping
+ *               past that window's open)
+ *   'error'   — the run failed              → RETRY_INTERVAL_MS
+ */
+export function nextDelayMs({
+  outcome,
+  nextOpenMs = null,
+  now = Date.now(),
+  activeMs = ACTIVE_INTERVAL_MS,
+  idleMs = IDLE_INTERVAL_MS,
+  retryMs = RETRY_INTERVAL_MS,
+  preOpenMs = PRE_OPEN_WINDOW_MS,
+}) {
+  if (outcome === 'error') return retryMs;
+  if (outcome === 'active') return activeMs;
+  if (Number.isFinite(nextOpenMs)) {
+    const until = nextOpenMs - now;
+    if (until <= preOpenMs) return activeMs;
+    return Math.max(activeMs, Math.min(idleMs, until - preOpenMs));
+  }
+  return idleMs;
+}
+
+/** Pure: is a capture due, given the last one's time? (CAPTURE_EVERY_MS with slack.) */
+export function captureDue(lastMs, now, everyMs = CAPTURE_EVERY_MS, slackMs = CAPTURE_SLACK_MS) {
+  return lastMs == null || now - lastMs >= everyMs - slackMs;
+}
+
+/** Pure: count one tick of `quality` (plus whether an observation was written). Mutates. */
+export function bumpQuality(counts, commodity, quality, { observed = false } = {}) {
+  const c = (counts[commodity] ??= { ticks: 0, obs: 0 });
+  c.ticks += 1;
+  c[quality] = (c[quality] ?? 0) + 1;
+  if (observed) c.obs += 1;
+  return counts;
+}
+
+/** Pure: one log line per metal, e.g. `silver ticks=240 obs=60 ok=200 error=2`. */
+export function formatQualityCounts(counts) {
+  return Object.entries(counts).map(([commodity, c]) => {
+    const { ticks, obs, ...q } = c;
+    const parts = Object.entries(q)
+      .sort((a, b) => b[1] - a[1])
+      .map(([k, v]) => `${k}=${v}`);
+    return `${commodity} ticks=${ticks} obs=${obs} ${parts.join(' ')}`.trim();
+  });
+}
+
+function maybeLogQuality(now = Date.now()) {
+  if (now - state.qualitySince < QUALITY_LOG_EVERY_MS) return;
+  const mins = Math.round((now - state.qualitySince) / 60_000);
+  for (const line of formatQualityCounts(state.quality)) {
+    console.log(`[metals-15m] tick-quality ${mins}m ${line}`);
+  }
+  state.qualityLastHour = { since: new Date(state.qualitySince).toISOString(), counts: state.quality };
+  state.quality = {};
+  state.qualitySince = now;
+}
 
 let stopRequested = false;
 
@@ -464,169 +558,192 @@ export function buildPayload(cfg, { markets, spot, stats, now = Date.now() }) {
 
 // ── run loop ─────────────────────────────────────────────────────────────────
 
-export async function runMetals15mOnce({ now = Date.now() } = {}) {
-  if (!ENABLED) return { written: 0, skipped: 'METALS_15M_ENABLED=0' };
+/**
+ * One run for ONE metal: fetch its windows, write its payload, record its captures.
+ * Returns what the scheduler needs: { written, outcome, nextOpenMs }.
+ */
+export async function runMetalOnce(cfg, { now = Date.now() } = {}) {
+  if (!ENABLED) return { written: 0, outcome: 'closed', nextOpenMs: null };
   state.ticks += 1;
   state.lastRunAt = new Date(now).toISOString();
-
   let written = 0;
-  let anyActive = false;
+  let outcome = 'error';
+  let nextOpenMs = null;
+  let observed = false;
+  let quality = 'error';
+  try {
+    const markets = await fetchWindows(cfg.series, { now });
+    const spot = getPrice(cfg.pythSymbol);
+    const stats = getShortHorizonStats(cfg.commodity, { lookbackMin: 15, now: new Date(now) });
+    const envelope = buildPayload(cfg, { markets, spot, stats, now });
 
-  for (const cfg of Object.values(METALS)) {
-    try {
-      const markets = await fetchWindows(cfg.series, { now });
-      const spot = getPrice(cfg.pythSymbol);
-      const stats = getShortHorizonStats(cfg.commodity, { lookbackMin: 15, now: new Date(now) });
-      const envelope = buildPayload(cfg, { markets, spot, stats, now });
+    await upsertWidgetPayloads(cfg.slug, publicEnvelope(envelope), ['hero']);
+    written += 1;
 
-      if (!envelope.data.market_closed) anyActive = true;
-
-      await upsertWidgetPayloads(cfg.slug, publicEnvelope(envelope), ['hero']);
-      written += 1;
-
-      // Internal shape (carries the spot) — for the captures below only.
-      const d = envelope.data;
-      latestReference[cfg.commodity] =
-        !d.market_closed && d.strike != null
-          ? { price: d.strike, windowOpen: d.window?.open ?? null, at: now }
-          : null;
-      // Our own read at the settling instant — the other half of the
-      // settlement-fidelity comparison against Kalshi's published
-      // `expiration_value`. Deliberately NOT in the settle sweep: that grades
-      // windows which may have closed hours earlier, so getPrice() there would
-      // store today's spot against an old settle. Failure is swallowed for the
-      // same reason as the shadow record below — the tool page is the product.
-      if (
-        !d.market_closed &&
-        d.window?.close &&
-        d.spot != null &&
-        d.spot_age_s != null &&
-        d.spot_age_s <= MAX_SPOT_AGE_S &&
-        d.window.seconds_remaining != null &&
-        d.window.seconds_remaining <= SETTLE_CAPTURE_LEAD_S
-      ) {
-        try {
-          await recordSettlementSpotCapture({
-            commodity: cfg.commodity,
-            series: cfg.series,
-            eventTicker: d.window.event_ticker,
-            marketTicker: d.window.ticker,
-            windowCloseAt: d.window.close,
-            ourSpot: d.spot,
-            spotAgeS: d.spot_age_s,
-            leadS: d.window.seconds_remaining,
-            kind: 'settle',
-          });
-        } catch (err) {
-          console.warn(
-            `[metals-15m] ${cfg.commodity} settle-spot capture failed: ${(err?.message || err).toString().slice(0, 200)}`,
-          );
-        }
+    // Internal shape (carries the spot) — for the captures below only.
+    const d = envelope.data;
+    latestReference[cfg.commodity] =
+      !d.market_closed && d.strike != null
+        ? { price: d.strike, windowOpen: d.window?.open ?? null, at: now }
+        : null;
+    // Our own read at the settling instant — the other half of the
+    // settlement-fidelity comparison against Kalshi's published
+    // `expiration_value`. Deliberately NOT in the settle sweep: that grades
+    // windows which may have closed hours earlier, so getPrice() there would
+    // store today's spot against an old settle. Failure is swallowed for the
+    // same reason as the shadow record below — the tool page is the product.
+    if (
+      !d.market_closed &&
+      d.window?.close &&
+      d.spot != null &&
+      d.spot_age_s != null &&
+      d.spot_age_s <= MAX_SPOT_AGE_S &&
+      d.window.seconds_remaining != null &&
+      d.window.seconds_remaining <= SETTLE_CAPTURE_LEAD_S &&
+      // Same ~15 s cadence as before B1, whatever this metal's tick (the later
+      // capture still overwrites the earlier one).
+      captureDue(state.lastSettleCaptureAt[cfg.commodity], now)
+    ) {
+      state.lastSettleCaptureAt[cfg.commodity] = now;
+      try {
+        await recordSettlementSpotCapture({
+          commodity: cfg.commodity,
+          series: cfg.series,
+          eventTicker: d.window.event_ticker,
+          marketTicker: d.window.ticker,
+          windowCloseAt: d.window.close,
+          ourSpot: d.spot,
+          spotAgeS: d.spot_age_s,
+          leadS: d.window.seconds_remaining,
+          kind: 'settle',
+        });
+      } catch (err) {
+        console.warn(
+          `[metals-15m] ${cfg.commodity} settle-spot capture failed: ${(err?.message || err).toString().slice(0, 200)}`,
+        );
       }
-
-      // The SIGNAL capture — the first tick this window's divergence clears its
-      // own fee band, i.e. the moment someone acting on this tool would buy.
-      //
-      // ⛔ RECORDS THE EXECUTABLE BOOK, not the mid. Every edge figure we have
-      // for this tool is measured against the mid, and you cannot trade the mid.
-      // Measured 2026-09-08 over 2,086 graded windows per metal: the flagged
-      // side wins 55.2% (gold) / 54.0% (silver) and STILL loses money at the mid
-      // (−0.35c / −1.34c per contract). The real fill is the ask, so the honest
-      // number is worse — and yes_bid/yes_ask were never persisted for metals,
-      // so it has never been measurable. This is that measurement.
-      //
-      // Insert-only (ignoreDuplicates on the signal kind): the first qualifying
-      // tick is the entry a trader could actually have taken.
-      if (
-        !d.market_closed &&
-        d.window?.close &&
-        d.fair_yes != null &&
-        d.divergence_pp != null &&
-        d.fee_band_pp != null &&
-        Math.abs(d.divergence_pp) > d.fee_band_pp &&
-        d.book?.yes_bid != null &&
-        d.book?.yes_ask != null
-      ) {
-        try {
-          await recordSettlementSpotCapture({
-            commodity: cfg.commodity,
-            series: cfg.series,
-            kind: 'signal',
-            eventTicker: d.window.event_ticker,
-            marketTicker: d.window.ticker,
-            windowCloseAt: d.window.close,
-            ourSpot: d.spot,
-            spotAgeS: d.spot_age_s,
-            leadS: d.window.seconds_remaining,
-            yesBidCents: d.book.yes_bid,
-            yesAskCents: d.book.yes_ask,
-            midCents: d.book.mid,
-            strike: d.strike,
-            fair: d.fair_yes,
-            tauS: d.window.seconds_remaining,
-          });
-        } catch (err) {
-          console.warn(
-            `[metals-15m] ${cfg.commodity} signal capture failed: ${(err?.message || err).toString().slice(0, 200)}`,
-          );
-        }
-      }
-
-      // Phase 2: accumulate the shadow record. Only once fair value is real —
-      // a `warming` tick has no model number to grade, and writing one would
-      // put a null-fair row in the graded table.
-      // ⛔ 'sigma_clamped' ROWS MUST BE RECORDED TOO — excluding them would
-      // blind the very research this record exists for. They carry a real
-      // fair_yes (computed on the rail) so they are gradeable, and they are
-      // precisely the population the band needs calibrating against. Before
-      // quality gained that value these rows read 'ok' and WERE recorded;
-      // narrowing the gate silently would have dropped them.
-      const gradeable = d.quality === 'ok' || d.quality === 'sigma_clamped';
-      if (!d.market_closed && gradeable && d.fair_yes != null && d.book?.mid != null) {
-        try {
-          await recordFifteenMinObservation({
-            commodity: cfg.commodity,
-            series: cfg.series,
-            eventTicker: d.window.event_ticker,
-            marketTicker: d.window.ticker,
-            windowOpen: d.window.open,
-            windowClose: d.window.close,
-            strike: d.strike,
-            midCents: d.book.mid,
-            fair: d.fair_yes,
-            sigma: d.sigma_15m,
-            sigmaRaw: d.sigma_15m_raw,
-            divergencePp: d.divergence_pp,
-            bandPp: d.fee_band_pp,
-            tauS: d.window.seconds_remaining,
-            volumeFp: d.book.volume_fp,
-            oiFp: d.book.oi_fp,
-            // Already in hand (built above, already sent to settlement_spot_captures);
-            // the RPC snapshots them at t5 exactly as it does mid/fair/sigma.
-            yesBidCents: d.book.yes_bid,
-            yesAskCents: d.book.yes_ask,
-          });
-          state.observations += 1;
-        } catch (err) {
-          // Shadow logging must never take the payload writer down with it —
-          // the tool page is the product, the shadow record is research.
-          console.warn(
-            `[metals-15m] ${cfg.commodity} observation failed: ${(err?.message || err).toString().slice(0, 200)}`,
-          );
-        }
-      }
-      state.perMetal[cfg.commodity] = {
-        quality: envelope.data.quality,
-        marketClosed: envelope.data.market_closed,
-        fairYes: envelope.data.fair_yes,
-        at: envelope.as_of,
-      };
-    } catch (err) {
-      state.lastErrorAt = new Date().toISOString();
-      state.lastError = (err?.message || String(err)).slice(0, 240);
-      console.warn(`[metals-15m] ${cfg.commodity} tick failed: ${state.lastError}`);
     }
+
+    // The SIGNAL capture — the first tick this window's divergence clears its
+    // own fee band, i.e. the moment someone acting on this tool would buy.
+    //
+    // ⛔ RECORDS THE EXECUTABLE BOOK, not the mid. Every edge figure we have
+    // for this tool is measured against the mid, and you cannot trade the mid.
+    // Measured 2026-09-08 over 2,086 graded windows per metal: the flagged
+    // side wins 55.2% (gold) / 54.0% (silver) and STILL loses money at the mid
+    // (−0.35c / −1.34c per contract). The real fill is the ask, so the honest
+    // number is worse — and yes_bid/yes_ask were never persisted for metals,
+    // so it has never been measurable. This is that measurement.
+    //
+    // Insert-only (ignoreDuplicates on the signal kind): the first qualifying
+    // tick is the entry a trader could actually have taken.
+    if (
+      !d.market_closed &&
+      d.window?.close &&
+      d.fair_yes != null &&
+      d.divergence_pp != null &&
+      d.fee_band_pp != null &&
+      Math.abs(d.divergence_pp) > d.fee_band_pp &&
+      d.book?.yes_bid != null &&
+      d.book?.yes_ask != null &&
+      // Once landed for this market, don't re-send it every tick (the insert is
+      // ignoreDuplicates anyway; this only saves the round trip at gold's 5 s).
+      state.signalSent[cfg.commodity] !== d.window.ticker
+    ) {
+      try {
+        await recordSettlementSpotCapture({
+          commodity: cfg.commodity,
+          series: cfg.series,
+          kind: 'signal',
+          eventTicker: d.window.event_ticker,
+          marketTicker: d.window.ticker,
+          windowCloseAt: d.window.close,
+          ourSpot: d.spot,
+          spotAgeS: d.spot_age_s,
+          leadS: d.window.seconds_remaining,
+          yesBidCents: d.book.yes_bid,
+          yesAskCents: d.book.yes_ask,
+          midCents: d.book.mid,
+          strike: d.strike,
+          fair: d.fair_yes,
+          tauS: d.window.seconds_remaining,
+        });
+        state.signalSent[cfg.commodity] = d.window.ticker;
+      } catch (err) {
+        console.warn(
+          `[metals-15m] ${cfg.commodity} signal capture failed: ${(err?.message || err).toString().slice(0, 200)}`,
+        );
+      }
+    }
+
+    // Phase 2: accumulate the shadow record. Only once fair value is real —
+    // a `warming` tick has no model number to grade, and writing one would
+    // put a null-fair row in the graded table.
+    // ⛔ 'sigma_clamped' ROWS MUST BE RECORDED TOO — excluding them would
+    // blind the very research this record exists for. They carry a real
+    // fair_yes (computed on the rail) so they are gradeable, and they are
+    // precisely the population the band needs calibrating against. Before
+    // quality gained that value these rows read 'ok' and WERE recorded;
+    // narrowing the gate silently would have dropped them.
+    const gradeable = d.quality === 'ok' || d.quality === 'sigma_clamped';
+    if (
+      !d.market_closed &&
+      gradeable &&
+      d.fair_yes != null &&
+      d.book?.mid != null &&
+      captureDue(state.lastCaptureAt[cfg.commodity], now)
+    ) {
+      state.lastCaptureAt[cfg.commodity] = now;
+      try {
+        await recordFifteenMinObservation({
+          commodity: cfg.commodity,
+          series: cfg.series,
+          eventTicker: d.window.event_ticker,
+          marketTicker: d.window.ticker,
+          windowOpen: d.window.open,
+          windowClose: d.window.close,
+          strike: d.strike,
+          midCents: d.book.mid,
+          fair: d.fair_yes,
+          sigma: d.sigma_15m,
+          sigmaRaw: d.sigma_15m_raw,
+          divergencePp: d.divergence_pp,
+          bandPp: d.fee_band_pp,
+          tauS: d.window.seconds_remaining,
+          volumeFp: d.book.volume_fp,
+          oiFp: d.book.oi_fp,
+          // Already in hand (built above, already sent to settlement_spot_captures);
+          // the RPC snapshots them at t5 exactly as it does mid/fair/sigma.
+          yesBidCents: d.book.yes_bid,
+          yesAskCents: d.book.yes_ask,
+        });
+        state.observations += 1;
+        observed = true;
+      } catch (err) {
+        // Shadow logging must never take the payload writer down with it —
+        // the tool page is the product, the shadow record is research.
+        console.warn(
+          `[metals-15m] ${cfg.commodity} observation failed: ${(err?.message || err).toString().slice(0, 200)}`,
+        );
+      }
+    }
+    state.perMetal[cfg.commodity] = {
+      quality: envelope.data.quality,
+      marketClosed: envelope.data.market_closed,
+      fairYes: envelope.data.fair_yes,
+      at: envelope.as_of,
+    };
+    quality = envelope.data.quality;
+    outcome = envelope.data.market_closed ? (envelope.data.next_window ? 'between' : 'closed') : 'active';
+    const nextOpen = envelope.data.next_window?.open ? Date.parse(envelope.data.next_window.open) : NaN;
+    nextOpenMs = Number.isFinite(nextOpen) ? nextOpen : null;
+  } catch (err) {
+    state.lastErrorAt = new Date().toISOString();
+    state.lastError = (err?.message || String(err)).slice(0, 240);
+    console.warn(`[metals-15m] ${cfg.commodity} tick failed: ${state.lastError}`);
   }
+  bumpQuality(state.quality, cfg.commodity, quality, { observed });
+  maybeLogQuality(now);
 
   state.writes += written;
   if (written > 0) {
@@ -635,20 +752,35 @@ export async function runMetals15mOnce({ now = Date.now() } = {}) {
   } else {
     setFeedStatus('metals_15m_engine', { connected: false, lastError: state.lastError });
   }
+  return { written, outcome, nextOpenMs };
+}
+
+/** Every metal once, in sequence — the pre-2026-12-14 entry point, kept for callers/tests. */
+export async function runMetals15mOnce({ now = Date.now() } = {}) {
+  if (!ENABLED) return { written: 0, skipped: 'METALS_15M_ENABLED=0' };
+  let written = 0;
+  let anyActive = false;
+  for (const cfg of Object.values(METALS)) {
+    const r = await runMetalOnce(cfg, { now });
+    written += r.written;
+    if (r.outcome === 'active') anyActive = true;
+  }
   return { written, anyActive };
 }
 
-function schedule(delayMs) {
+function scheduleMetal(cfg, delayMs) {
   if (stopRequested) return;
-  state.timer = setTimeout(async () => {
-    let nextDelay = ACTIVE_INTERVAL_MS;
+  state.timers[cfg.commodity] = setTimeout(async () => {
+    let r = { outcome: 'error', nextOpenMs: null };
     try {
-      const { anyActive } = await runMetals15mOnce();
-      nextDelay = anyActive ? ACTIVE_INTERVAL_MS : IDLE_INTERVAL_MS;
+      r = await runMetalOnce(cfg);
     } catch {
-      nextDelay = IDLE_INTERVAL_MS;
+      /* runMetalOnce logs its own failures */
     }
-    schedule(nextDelay);
+    scheduleMetal(
+      cfg,
+      nextDelayMs({ outcome: r.outcome, nextOpenMs: r.nextOpenMs, activeMs: cfg.activeIntervalMs ?? ACTIVE_INTERVAL_MS }),
+    );
   }, delayMs);
 }
 
@@ -675,10 +807,11 @@ export function bootstrapMetals15m() {
   if (!ENABLED) return;
   // 40s — after the macro (15s), Gamma (20s) and Polymarket US (35s)
   // bootstraps, and far enough in that the Pyth buffer has begun filling.
-  setTimeout(() => {
-    runMetals15mOnce().catch(() => {});
-    schedule(ACTIVE_INTERVAL_MS);
-  }, 40_000);
+  // One timer per metal (B1): staggered 1 s apart so their Kalshi calls never
+  // land in the same instant.
+  Object.values(METALS).forEach((cfg, i) => {
+    setTimeout(() => scheduleMetal(cfg, 0), 40_000 + i * 1_000);
+  });
   // 90s — after the first payload tick, so the first sweep has something to
   // grade against on a warm restart.
   setTimeout(() => {
@@ -696,6 +829,10 @@ export function stopMetals15m() {
   if (state.timer) {
     clearTimeout(state.timer);
     state.timer = null;
+  }
+  for (const [k, t] of Object.entries(state.timers)) {
+    clearTimeout(t);
+    delete state.timers[k];
   }
   if (state.sweepTimer) {
     clearTimeout(state.sweepTimer);
@@ -747,6 +884,12 @@ export function getMetals15mState() {
     lastErrorAt: state.lastErrorAt,
     lastError: state.lastError,
     perMetal: state.perMetal,
+    // U2(a): ticks by quality per metal — the current hour so far and the last full one.
+    qualityThisHour: { since: new Date(state.qualitySince).toISOString(), counts: state.quality },
+    qualityLastHour: state.qualityLastHour,
+    intervalsMs: Object.fromEntries(
+      Object.values(METALS).map((m) => [m.commodity, m.activeIntervalMs ?? ACTIVE_INTERVAL_MS]),
+    ),
   };
 }
 
@@ -838,4 +981,15 @@ export async function sweepSettles({ now = Date.now(), timeoutMs = 20_000 } = {}
   return { graded };
 }
 
-export const __test__ = { FEE_COEFFICIENT, SECONDS_PER_YEAR, MAX_SPOT_AGE_S, numOrNull };
+export const __test__ = {
+  FEE_COEFFICIENT,
+  SECONDS_PER_YEAR,
+  MAX_SPOT_AGE_S,
+  numOrNull,
+  ACTIVE_INTERVAL_MS,
+  GOLD_INTERVAL_MS,
+  IDLE_INTERVAL_MS,
+  RETRY_INTERVAL_MS,
+  PRE_OPEN_WINDOW_MS,
+  CAPTURE_EVERY_MS,
+};

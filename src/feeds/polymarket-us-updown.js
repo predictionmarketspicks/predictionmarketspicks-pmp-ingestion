@@ -6,7 +6,7 @@
 //
 // What it writes:
 //   poly_us_updown_book_5s  — top of book (Up/"Yes" side) for the CURRENT 5m window of BTC, ETH,
-//                             SOL and XRP every 15 s, every 5 s in the final 90 s (~32 rows a
+//                             SOL, XRP and (since 2026-12-17) DOGE, HYPE, ZEC, BNB every 15 s, every 5 s in the final 90 s (~32 rows a
 //                             window, ~37K a day; BTC every 5 s for the whole window, ~60 rows,
 //                             +8K a day, BTC5M_BOARD_REDESIGN U2), plus the current 15m window in ITS final 5 min
 //                             at the same cadence (the site's "same closing minute" panel, ~12K a
@@ -17,7 +17,8 @@
 //                             14-day TTL (pg_cron poly-us-updown-book-cull).
 //   poly_us_updown_windows  — one permanent ledger row per 5m AND 15m window, rolled 2 min after
 //                             the close (retried each minute until 30 min after) from the closed
-//                             event's outcome + published terms and this process's own book samples.
+//                             event's outcome + published terms and this process's own book samples,
+//                             plus `shares_traded` from the market's /bbo (contracts, not dollars).
 //
 // Reads (public gateway, no key):
 //   GET /v1/events/slug/<coin>-updown-<h>-<UTC start>z — once per window for the market slug, and
@@ -42,7 +43,13 @@ const BASE = process.env.POLY_US_GATEWAY_BASE || 'https://gateway.polymarket.us'
 const UA = { 'User-Agent': 'PredictionMarketsPicks/1.0', Accept: 'application/json' };
 const ENABLED = process.env.POLY_US_UPDOWN_ENABLED !== '0';
 
-export const COINS = ['btc', 'eth', 'sol', 'xrp'];
+/**
+ * DOGE, HYPE, ZEC and BNB listed 5m + 15m on Polymarket US on 2026-12-15 (PMP POLY_US_ALTCOINS_ONE_PAGE_2026-12-17
+ * U2): same 5 s book cadence and ledger rule as SOL/XRP, for the site's one altcoins page. Their market slugs are
+ * `cpc<coin>-<coin>-updown-…` (BTC alone is `cpc-btc-…`) — read from the event, never built here. No spot for them.
+ */
+export const ALTCOINS = ['doge', 'hype', 'zec', 'bnb'];
+export const COINS = ['btc', 'eth', 'sol', 'xrp', ...ALTCOINS];
 /**
  * Polymarket US 15-minute metals (FIVE_FIFTEEN_MIN_TOOLS_DEEP_DIVE_2026-12-04 U4b): recorded by the hourly
  * sweep ONLY — closed windows into the ledger for the site's tape and base rates. No live sampling, no spot
@@ -50,7 +57,7 @@ export const COINS = ['btc', 'eth', 'sol', 'xrp'];
  * `gold|silver|wti-updown-15m-…z` confirmed on the gateway 2026-12-04. Weekend/closed windows 404 → skipped.
  */
 export const SWEEP_METALS = ['gold', 'silver', 'wti'];
-/** Coins the sweep records per horizon: the four coins everywhere, plus the metals at 15m. */
+/** Coins the sweep records per horizon: the eight coins everywhere, plus the metals at 15m. */
 export function sweepCoins(horizon) {
   return horizon === '15m' ? [...COINS, ...SWEEP_METALS] : COINS;
 }
@@ -163,6 +170,16 @@ export function midCents(s) {
 export function spotColumns(coin, spot) {
   if (!SPOT_COINS.has(coin) || !spot || spot.source !== COINBASE_SOURCE_TAG) return { pub_spot: null, pub_spot_age_ms: null, pub_spot_source: null };
   return { pub_spot: spot.price, pub_spot_age_ms: Math.max(0, Math.round(spot.ageMs)), pub_spot_source: spot.source };
+}
+
+/**
+ * Contracts traded in a window from `/v1/markets/<market slug>/bbo` (`marketData.sharesTraded`, $1 notional each —
+ * contracts, never dollars). The event body carries no volume field and `/trades` + `/stats` 404 (measured
+ * 2026-12-17). Null when absent or unparseable — never 0. Mirror of the site's lib/five-min/ledger.ts sharesTradedFromBbo.
+ */
+export function sharesTradedFromBbo(body) {
+  const v = num(body?.marketData?.sharesTraded);
+  return v != null && v >= 0 ? v : null;
 }
 
 /** The four ledger prices from one window's samples ({tau_ms, up_bid, up_ask}, any order). */
@@ -350,6 +367,12 @@ async function flush() {
   state.rowsWritten += rows.length;
 }
 
+/** A closed window's contracts traded, or null on any failure (one extra read per window, at the roll). */
+async function sharesTradedFor(marketSlug) {
+  const r = await getJson(`/v1/markets/${encodeURIComponent(marketSlug)}/bbo`);
+  return r.status === 200 ? sharesTradedFromBbo(r.body) : null;
+}
+
 async function rollDue(nowMs) {
   for (const [key, dueMs] of pendingRolls) {
     if (nowMs < dueMs) continue;
@@ -367,6 +390,7 @@ async function rollDue(nowMs) {
       pendingRolls.set(key, nowMs + 15_000); // not resolved yet — retry in 15 s
       continue;
     }
+    row.shares_traded = await sharesTradedFor(row.market_slug);
     const { error } = await getClient().from('poly_us_updown_windows').upsert(row, { onConflict: 'coin,horizon,window_start' });
     if (error) {
       noteError('ledger upsert', error);
@@ -388,7 +412,7 @@ export async function sweepMissing({ hours = 6, nowMs = Date.now() } = {}) {
     .select('coin, horizon, window_start')
     .gte('window_start', since)
     .order('window_start', { ascending: true })
-    .limit(1000); // 6 h × ((12 + 4) × 4 coins + 4 × 3 metals) = 456 rows max — inside one page
+    .limit(1000); // 6 h × ((12 + 4) × 8 coins + 4 × 3 metals) = 840 rows max — inside one page
   if (error) {
     noteError('sweep read', error);
     return 0;
@@ -405,6 +429,7 @@ export async function sweepMissing({ hours = 6, nowMs = Date.now() } = {}) {
         const ev = await getJson(`/v1/events/slug/${eventSlug(coin, horizon, s)}`);
         const row = ev.body ? ledgerRow(ev.body, coin, horizon, []) : null;
         if (!row) continue;
+        row.shares_traded = await sharesTradedFor(row.market_slug);
         const { error: e2 } = await getClient().from('poly_us_updown_windows').upsert(row, { onConflict: 'coin,horizon,window_start', ignoreDuplicates: true });
         if (e2) noteError('sweep upsert', e2);
         else wrote += 1;

@@ -2,7 +2,7 @@
 // prediction-marketspicks/handoffs/FINAL_MINUTE_LANE_AND_5MIN_HUB_2026-10-27.md §4.6
 
 import { describe, it, expect } from 'vitest';
-import { eventSlug, windowStart, shouldSample, topOfBook, topFromEventMarket, bookTransactMs, bookAgeMs, freshPath, midCents, windowPrices, resolvedResult, ledgerRow, spotColumns, sweepCoins, SWEEP_METALS, COINS } from '../src/feeds/polymarket-us-updown.js';
+import { eventSlug, windowStart, shouldSample, topOfBook, topFromEventMarket, bookTransactMs, bookAgeMs, freshPath, midCents, windowPrices, resolvedResult, ledgerRow, spotColumns, sweepCoins, SWEEP_METALS, COINS, ALTCOINS, sharesTradedFromBbo } from '../src/feeds/polymarket-us-updown.js';
 
 const T = Date.parse('2026-10-27T12:30:00Z');
 
@@ -192,5 +192,26 @@ describe('U4b: Polymarket US 15-minute metals in the sweep', () => {
     expect(row.result).toBe('up');
     expect(row.source).toBe('backfill');
     expect(row.up_final_c).toBeNull();
+  });
+});
+
+describe('altcoins + window volume (PMP POLY_US_ALTCOINS_ONE_PAGE U2)', () => {
+  it('captures the four new coins beside the original four, at both horizons', () => {
+    expect(ALTCOINS).toEqual(['doge', 'hype', 'zec', 'bnb']);
+    expect(COINS).toEqual(['btc', 'eth', 'sol', 'xrp', 'doge', 'hype', 'zec', 'bnb']);
+    expect(sweepCoins('5m')).toEqual(COINS);
+  });
+  it('event slugs follow the existing pattern for a new coin', () => {
+    expect(eventSlug('doge', '5m', Date.UTC(2026, 11, 17, 19, 5))).toBe('doge-updown-5m-2026-12-17-1905z');
+  });
+  it('no spot columns for the new coins', () => {
+    expect(spotColumns('doge', { price: 0.1, ageMs: 10, source: 'coinbase' })).toEqual({ pub_spot: null, pub_spot_age_ms: null, pub_spot_source: null });
+  });
+  it('reads contracts traded from /bbo (live shape 2026-12-17), null when absent, never 0 by default', () => {
+    expect(sharesTradedFromBbo({ marketData: { marketSlug: 'cpcdoge-doge-updown-5m-2026-12-17-1905z', sharesTraded: '267.9900', state: 'MARKET_STATE_EXPIRED' } })).toBe(267.99);
+    expect(sharesTradedFromBbo({ marketData: { sharesTraded: '0.0000' } })).toBe(0);
+    expect(sharesTradedFromBbo({ marketData: {} })).toBeNull();
+    expect(sharesTradedFromBbo(null)).toBeNull();
+    expect(sharesTradedFromBbo({ marketData: { sharesTraded: 'x' } })).toBeNull();
   });
 });

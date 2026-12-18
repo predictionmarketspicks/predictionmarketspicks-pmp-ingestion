@@ -22,7 +22,7 @@ import { warmVolCache, estimateVol, getRealizedVol20 } from './vol.js';
 import { getShortHorizonStats } from './short-horizon-vol.js';
 import { getCalibrationMap, applyCalibration, isCalibrationActive, getVarianceClock } from './calibration.js';
 import { effectiveYearFraction, resolveVarianceClock } from './variance-clock.js';
-import { applyEngineRules, ruleContext } from './engine-rules.js';
+import { applyEngineRules, ruleContext, downgradedTier } from './engine-rules.js';
 import { commodityEntryRange } from './max-entry.js';
 import {
   ENTRY_COST_FLOOR,
@@ -1148,6 +1148,10 @@ export async function computeSnapshot(config, event, { now = new Date(), afterHo
   // Loop v2: strike → { rules: [rule ids], hot_pot } for every row a rule touched; the
   // minted pick's regime_tags carries it (index.js postMintedPick). Not an upsert column.
   const ruleTags = {};
+  // A2 / EDGE_TOOLS U1 (2026-12-18): rows a downgrade rule took out of the mint (MODERATE/STRONG → below),
+  // keyed by strike. Graded off the record in commodity_longshot_shadow (reason 'rule_downgrade') so a
+  // "WATCH, still published and graded" rule never silently drops the pick from every ledger.
+  const ruleDowngradeCandidates = [];
   // Loop v2 U5: strikes a promote rule lifted past the side gate this snapshot, with the state the
   // gate left them in — selectBestLiftedStrike() keeps one per event. Not an upsert column.
   const liftedStrikes = new Map();
@@ -1740,6 +1744,7 @@ export async function computeSnapshot(config, event, { now = new Date(), afterHo
       kalshiYes: kalshiProb,
       chosenEdge,
       fusedTier: fusedTierStr,
+      minutesToClose,
     }));
     let ruleHotPot = null;
     if (ruleVerdict.matched.length > 0) {
@@ -1783,10 +1788,22 @@ export async function computeSnapshot(config, event, { now = new Date(), afterHo
           rationale = `${rationale ?? ''} (promoted by rule — side gate lifted on ${(Math.abs(chosenEdge) * 100).toFixed(1)}pp gross)`.trim();
         }
         if (ruleVerdict.downgrade) {
-          fusedTierStr = downgradeFusedTier(fusedTierStr);
+          const before = { direction, tier: fusedTierStr };
+          fusedTierStr = downgradedTier(fusedTierStr, ruleVerdict.capTier, downgradeFusedTier);
           tierInt = confidenceTierInt(fusedTierStr);
           confidence = downgradeLegacyConfidence(confidence);
+          if (ruleVerdict.capTier && confidence === 'medium' && fusedTierStr !== 'MODERATE' && fusedTierStr !== 'STRONG') confidence = 'low';
           if (fusedTierStr === 'NO_EDGE') direction = 'PASS';
+          const mintable = (t) => t === 'MODERATE' || t === 'STRONG';
+          if (mintable(before.tier) && !mintable(fusedTierStr) && (before.direction === 'BUY YES' || before.direction === 'BUY NO')) {
+            ruleDowngradeCandidates.push({
+              strike: kSpot,
+              direction: before.direction,
+              tier: before.tier,
+              minutesToClose,
+              ruleIds: ruleVerdict.ruleIds,
+            });
+          }
         }
         if (ruleVerdict.alert) ruleHotPot = ruleVerdict.hotPot;
       }
@@ -1967,6 +1984,7 @@ export async function computeSnapshot(config, event, { now = new Date(), afterHo
   const noSideShadow = config.noSideShadow === true
     ? selectNoSideShadow(noSideCandidates, ivCapped)
     : [];
+  const ruleDowngradeShadow = afterHours ? [] : selectRuleDowngradeShadow(ruleDowngradeCandidates, ivCapped, config);
 
   // Max entry (2026-10-23): the price range this engine's own BUY rule still
   // passes in, stamped on every BUY row so the pick mint, the alert and the
@@ -2082,6 +2100,8 @@ export async function computeSnapshot(config, event, { now = new Date(), afterHo
     // 'no_side'); [] unless config.noSideShadow. Written by index.js, never
     // upserted into commodity_edge_signals, so the mint can't see them.
     noSideShadow,
+    // A2: rows a downgrade rule took out of the mint, graded off the record (reason 'rule_downgrade').
+    ruleDowngradeShadow,
   };
 }
 
@@ -2116,6 +2136,59 @@ export const NO_SIDE_SHADOW = Object.freeze({
   minCost: ENTRY_COST_FLOOR,
   noFloor: MIN_EDGE_PP_NO,
 });
+
+const SHADOW_TOOL_SLUG = { silver: 'silver-edge', gold: 'gold-edge', oil: 'oil-edge', bitcoin: 'bitcoin-edge' };
+
+/**
+ * Pure (A2 / EDGE_TOOLS U1, 2026-12-18). Rows a downgrade rule moved below the mint → off-record shadow rows
+ * (reason 'rule_downgrade'), only where the row would otherwise have been minted: a clean quality_flag, a side
+ * cost at or above the 40¢ entry floor, and within the mint's horizon (1 day for bitcoin, 7 days otherwise).
+ * Same probability the mint would have stored (physical under v2, else options, else the price).
+ */
+export function selectRuleDowngradeShadow(candidates, rows, config) {
+  const slug = SHADOW_TOOL_SLUG[String(config?.commodity ?? '').toLowerCase()];
+  if (!slug) return [];
+  const byStrike = new Map(rows.map((r) => [String(r.strike), r]));
+  const out = [];
+  for (const c of candidates) {
+    const r = byStrike.get(String(c.strike));
+    if (!r || r.quality_flag != null || r.entry_floor != null) continue;
+    const yes = Number(r.kalshi_yes);
+    if (!Number.isFinite(yes) || yes <= 0 || yes >= 1) continue;
+    const side = c.direction === 'BUY NO' ? 'NO' : 'YES';
+    const cost = side === 'YES' ? yes : 1 - yes;
+    if (cost < ENTRY_COST_FLOOR) continue;
+    const horizonMs = (slug === 'bitcoin-edge' ? 1 : 7) * 86_400_000;
+    const closeMs = Date.parse(r.event_close_at ?? '');
+    if (Number.isFinite(closeMs) && closeMs - Date.parse(r.snapshot_at) > horizonMs) continue;
+    const prob = String(r.model_version ?? '').startsWith('v2_physical') && r.prob_physical != null ? r.prob_physical : (r.options_prob ?? yes);
+    const day = String(r.snapshot_at).slice(0, 10);
+    out.push({
+      tool_slug: slug,
+      reason: 'rule_downgrade',
+      picked_at: r.snapshot_at,
+      commodity: String(r.commodity).toLowerCase(),
+      event_ticker: r.event_ticker,
+      strike: r.strike,
+      resolves_at: r.event_close_at,
+      predicted_side: side,
+      predicted_prob: Math.min(0.999, Math.max(0.001, Number(prob))),
+      market_price_at_pick: yes,
+      cost: Math.round(cost * 10000) / 10000,
+      confidence: 'watch',
+      regime_tags: {
+        pre_rule_tier: c.tier,
+        rules: c.ruleIds,
+        edge_pp: r.fused_edge_pp ?? r.edge_pp ?? null,
+        minutes_to_close: c.minutesToClose == null ? null : Math.round(c.minutesToClose * 10) / 10,
+        model_version: r.model_version ?? null,
+        hour_utc: new Date(r.snapshot_at).getUTCHours(),
+      },
+      event_day_key: `${String(r.commodity).toLowerCase()}:${r.event_ticker}:${day}:rule_downgrade`,
+    });
+  }
+  return out;
+}
 
 /** Pure. Candidates from the side gate + the final rows → shadow rows, best NO net first. */
 export function selectNoSideShadow(candidates, rows, o = NO_SIDE_SHADOW) {

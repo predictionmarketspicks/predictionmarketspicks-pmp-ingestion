@@ -1013,7 +1013,7 @@ export async function insertNoSideShadow(rows) {
   const { error } = await getClient()
     .from('commodity_longshot_shadow')
     .upsert(fresh, { onConflict: 'tool_slug,event_day_key', ignoreDuplicates: true });
-  if (error) throw new Error(`commodity_longshot_shadow (no_side): ${error.message}`);
+  if (error) throw new Error(`commodity_longshot_shadow (${fresh[0]?.reason ?? 'shadow'}): ${error.message}`);
   for (const r of fresh) _noSideShadowWritten.add(r.event_day_key);
   if (_noSideShadowWritten.size > 5000) _noSideShadowWritten.clear();
   return { count: fresh.length };

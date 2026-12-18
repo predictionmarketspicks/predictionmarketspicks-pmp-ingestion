@@ -627,6 +627,20 @@ async function runSnapshotOnceInner(state) {
         }
       }
     }
+    // A2 / EDGE_TOOLS U1 (2026-12-18): rows a downgrade rule moved below the mint, graded off the record
+    // (reason 'rule_downgrade'). Same isolation as the no-side shadow: a refused insert touches nothing else.
+    if (snap.ruleDowngradeShadow?.length) {
+      try {
+        const { count: nRd } = await insertNoSideShadow(snap.ruleDowngradeShadow);
+        if (nRd > 0) console.log(`[${config.commodity}] rule-downgrade shadow: +${nRd} off-record row(s)`);
+      } catch (err) {
+        const nowMs = Date.now();
+        if (!state.lastRdShadowWarnMs || nowMs - state.lastRdShadowWarnMs > 30 * 60 * 1000) {
+          state.lastRdShadowWarnMs = nowMs;
+          console.warn(`[${config.commodity}] rule-downgrade shadow write failed: ${err?.message || err}`);
+        }
+      }
+    }
     const top = snap.meta.topEdge;
     const topStr = top
       ? `top=${top.direction} $${top.strike.toFixed(2)} ${(top.edge_pp * 100).toFixed(1)}pp ${snap.meta.topTier}`

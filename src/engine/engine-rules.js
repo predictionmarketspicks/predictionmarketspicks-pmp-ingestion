@@ -58,6 +58,9 @@ const PREDICATE_KEYS = new Set([
   'hour_et_in',
   'dow_in',
   'pot_key',
+  // BTC committee A2 (site BTC_BOT_COMMITTEE_PIPELINE_AND_LAB_2026-12-18): minutes from the snapshot to the
+  // event close, ≥ this. Fails toward publishing (no match) when the ctx has no close time.
+  'minutes_to_close_min',
 ]);
 
 // Action PARAMETERS, not predicates. `engine_rules` has no params column, so a
@@ -70,7 +73,19 @@ const PREDICATE_KEYS = new Set([
 //   lift_side_gate   promote (EDGE_LOOP_V2 U5, S8): also lift the post-spread SIDE gate on a row whose
 //                    gross |edge| matched — the September metals publish path (side from the edge
 //                    sign, tier from the gross). Never a quality flag, never the 40¢ entry floor.
-const PARAM_KEYS = new Set(['size_cap_pct', 'supersedes', 'rung', 'unit', 'per_position', 'lift_side_gate']);
+//   cap_tier     downgrade (A2, 2026-12-18): demote to AT MOST this fused tier ('SPECULATIVE' = WATCH, never
+//                minted) instead of one notch, so a STRONG row cannot stay a PLAY under a "never PLAY" rule.
+const PARAM_KEYS = new Set(['size_cap_pct', 'supersedes', 'rung', 'unit', 'per_position', 'lift_side_gate', 'cap_tier']);
+
+/** Fused tier order for cap_tier (lowest first). */
+export const TIER_RANK = { NO_EDGE: 0, SPECULATIVE: 1, MODERATE: 2, STRONG: 3 };
+
+/** The tier after a downgrade: one notch, then capped at `capTier` when the rule names one. */
+export function downgradedTier(tier, capTier, oneNotch) {
+  const down = oneNotch(tier);
+  if (capTier == null || TIER_RANK[capTier] == null || TIER_RANK[down] == null) return down;
+  return TIER_RANK[down] > TIER_RANK[capTier] ? capTier : down;
+}
 
 const DOW_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ET_PARTS = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: '2-digit', weekday: 'short', hourCycle: 'h23' });
@@ -91,7 +106,7 @@ export function etClock(now = new Date()) {
  *   chosenEdge     the gross edge that drove the row (fraction, signed), null when none
  *   fusedTier      the pre-rules fused tier string
  */
-export function ruleContext({ commodity, now, direction, kalshiYes, chosenEdge, fusedTier }) {
+export function ruleContext({ commodity, now, direction, kalshiYes, chosenEdge, fusedTier, minutesToClose = null }) {
   const d = now instanceof Date ? now : new Date(now);
   const yes = kalshiYes == null || !Number.isFinite(Number(kalshiYes)) ? null : Number(kalshiYes);
   const sideCost = yes == null ? null : direction === 'BUY NO' ? 1 - yes : yes;
@@ -106,6 +121,7 @@ export function ruleContext({ commodity, now, direction, kalshiYes, chosenEdge, 
     edgePp: chosenEdge == null || !Number.isFinite(Number(chosenEdge)) ? null : Math.abs(Number(chosenEdge)) * 100,
     tier: tierInt,
     direction,
+    minutesToClose: minutesToClose == null || !Number.isFinite(Number(minutesToClose)) ? null : Number(minutesToClose),
   };
 }
 
@@ -289,6 +305,9 @@ export function conditionMatches(condition, ctx) {
       case 'pot_key':
         if (!potKeyMatches(raw, ctx)) return false;
         break;
+      case 'minutes_to_close_min':
+        if (!(ctx.minutesToClose != null && ctx.minutesToClose >= Number(raw))) return false;
+        break;
       default:
         return false;
     }
@@ -341,7 +360,7 @@ export function matchingRules(ctx, rules = _rules) {
  * honoured on EVERY pass, not just at boot.
  */
 export function applyEngineRules(ctx, opts = {}) {
-  const none = { suppress: false, downgrade: false, promote: false, liftSideGate: false, alert: false, hotPot: null, sizeCapPct: null, matched: [], ruleIds: [], note: null };
+  const none = { suppress: false, downgrade: false, capTier: null, promote: false, liftSideGate: false, alert: false, hotPot: null, sizeCapPct: null, matched: [], ruleIds: [], note: null };
   const enabled = opts.enabled ?? _enabled;
   if (!enabled) return none;
   const matched = matchingRules(ctx, opts.rules ?? _rules);
@@ -357,10 +376,15 @@ export function applyEngineRules(ctx, opts = {}) {
   let alert = false;
   let hotPot = null;
   let sizeCapPct = null;
+  let capTier = null;
   for (const r of matched) {
     if (superseded.has(String(r.id))) continue;
     if (r.action === 'suppress') suppress = true;
-    else if (r.action === 'downgrade') downgrade = true;
+    else if (r.action === 'downgrade') {
+      downgrade = true;
+      const cap = r.condition?.cap_tier;
+      if (TIER_RANK[cap] != null && (capTier == null || TIER_RANK[cap] < TIER_RANK[capTier])) capTier = cap;
+    }
     else if (r.action === 'promote') {
       promote = true;
       if (r.condition?.lift_side_gate === true) liftSideGate = true;
@@ -382,6 +406,7 @@ export function applyEngineRules(ctx, opts = {}) {
   return {
     suppress,
     downgrade,
+    capTier,
     promote,
     liftSideGate,
     alert,

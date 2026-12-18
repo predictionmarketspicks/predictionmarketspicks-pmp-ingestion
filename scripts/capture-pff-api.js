@@ -150,47 +150,67 @@ async function fetchAllTeamSlugs(season) {
 //
 // Returns { bio, roster } — `bio` keyed by playerId for the grades-player join,
 // `roster` a flat array of availability rows for the roster-status staging file.
-// 32 calls total, paced at ~4/sec.
+// 32 calls, run ROSTER_CONCURRENCY at a time (2026-11-17: the endpoint slowed
+// to ~21s/call, so 32 serial calls = ~11 min, far past the 180s shell cap).
+// 32 calls sits well inside the 100-reads/min account budget either way.
+// Returns `failed` — a team whose roster could not be fetched is NOT silently
+// dropped: main() refuses to write a partial roster-status file (1,540 rows of
+// 31 teams looks healthy to every count check, and the engine's availability
+// overlay would read the missing team as "no designations").
+const ROSTER_CONCURRENCY = Number(process.env.PFF_ROSTER_CONCURRENCY) || 8;
 async function fetchRosters(season, teams) {
   const bio = new Map();
   const roster = [];
-  for (const t of teams) {
-    try {
-      const body = await pffGet(`/v2/nfl/teams/${t.slug}/roster?season=${season}`);
-      for (const row of body.rows || []) {
-        bio.set(row.playerId, {
-          height: packedHeightToFeetInches(row.height),
-          weight: row.weight ?? null,
-          age: ageFromBirthDate(row.birthDate),
-          eligibilityYear: row.eligibilityYear ?? null,
-        });
-        roster.push({
-          // The vendor id, persisted deliberately — it is the join key the
-          // crosswalk resolves to a gsis id once, instead of name-matching on
-          // every run. First vendor id kept in an ext_* table; see the
-          // handoff for why that is the point.
-          pff_player_id: row.playerId != null ? String(row.playerId) : null,
-          name: row.name ?? null,
-          team: t.abbreviation ?? null,
-          position: row.position ?? null,
-          alignment: row.alignment ?? null,
-          unit: row.unit ?? null,
-          // ⚠️ depth ORDER (1,2,3…), not the nflverse "named starter" mark.
-          depth_order: row.depthOrder ?? null,
-          // active | out | questionable | … — normalised downstream, not here.
-          // ext-parse's "never guess" rule: pass the vendor's own word through.
-          status: row.status ?? null,
-          snap_pct: row.snapPct ?? null,
-          snap_counts: row.snapCounts ?? null,
-          jersey: row.jersey ?? null,
-        });
+  const failed = [];
+  const bodies = new Array(teams.length);
+  let next = 0;
+  async function worker() {
+    while (next < teams.length) {
+      const i = next++;
+      const t = teams[i];
+      try {
+        bodies[i] = await pffGet(`/v2/nfl/teams/${t.slug}/roster?season=${season}`);
+      } catch (err) {
+        console.warn(`  [roster] fetch failed for ${t.slug}: ${err.message}`);
+        failed.push(t.slug);
       }
-    } catch (err) {
-      console.warn(`  [roster] fetch failed for ${t.slug}: ${err.message}`);
     }
-    await sleep(250);
   }
-  return { bio, roster };
+  await Promise.all(Array.from({ length: Math.min(ROSTER_CONCURRENCY, teams.length) }, worker));
+  // Assemble in team order so the staging file is stable run to run.
+  teams.forEach((t, i) => {
+    const body = bodies[i];
+    if (!body) return;
+    for (const row of body.rows || []) {
+      bio.set(row.playerId, {
+        height: packedHeightToFeetInches(row.height),
+        weight: row.weight ?? null,
+        age: ageFromBirthDate(row.birthDate),
+        eligibilityYear: row.eligibilityYear ?? null,
+      });
+      roster.push({
+        // The vendor id, persisted deliberately — it is the join key the
+        // crosswalk resolves to a gsis id once, instead of name-matching on
+        // every run. First vendor id kept in an ext_* table; see the
+        // handoff for why that is the point.
+        pff_player_id: row.playerId != null ? String(row.playerId) : null,
+        name: row.name ?? null,
+        team: t.abbreviation ?? null,
+        position: row.position ?? null,
+        alignment: row.alignment ?? null,
+        unit: row.unit ?? null,
+        // ⚠️ depth ORDER (1,2,3…), not the nflverse "named starter" mark.
+        depth_order: row.depthOrder ?? null,
+        // active | out | questionable | … — normalised downstream, not here.
+        // ext-parse's "never guess" rule: pass the vendor's own word through.
+        status: row.status ?? null,
+        snap_pct: row.snapPct ?? null,
+        snap_counts: row.snapCounts ?? null,
+        jersey: row.jersey ?? null,
+      });
+    }
+  });
+  return { bio, roster, failed };
 }
 
 async function captureGradesPlayer(season, week, bioByPlayerId) {
@@ -299,11 +319,14 @@ async function main() {
   const wantsPlayer = opts.feeds.includes('grades-player');
   const wantsRoster = opts.feeds.includes('roster-status');
   if (wantsPlayer || wantsRoster) {
-    console.log('[roster] fetching 32 team rosters (paced, shared by grades-player + roster-status)…');
+    console.log(`[roster] fetching team rosters (${ROSTER_CONCURRENCY} at a time, shared by grades-player + roster-status)…`);
     const teams = await fetchAllTeamSlugs(opts.season);
-    const { bio, roster } = await fetchRosters(opts.season, teams);
+    const { bio, roster, failed } = await fetchRosters(opts.season, teams);
+    if (failed.length) process.exitCode = 1;
 
-    if (wantsRoster) {
+    if (wantsRoster && failed.length) {
+      console.error(`  [roster-status] NOT WRITTEN — ${failed.length}/${teams.length} team rosters failed (${failed.join(', ')}). A partial roster would read as "no designations" for those teams.`);
+    } else if (wantsRoster) {
       // ⚠️ A roster/status feed is WEEK-scoped even though the endpoint is not:
       // PFF serves today's roster, so the row is only meaningful stamped with
       // the week it was captured for. Same reasoning as grades-player.

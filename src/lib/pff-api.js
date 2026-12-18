@@ -12,6 +12,7 @@
 // the remaining-count header and backs off on 429 rather than hammering.
 
 const BASE = 'https://api.pff.com';
+const REQUEST_TIMEOUT_MS = Number(process.env.PFF_API_TIMEOUT_MS) || 60000;
 
 function apiKey() {
   const key = process.env.PFF_API_KEY;
@@ -39,9 +40,23 @@ async function throttleIfLow() {
 export async function pffGet(pathAndQuery, { retries = 3 } = {}) {
   await throttleIfLow();
   const url = pathAndQuery.startsWith('http') ? pathAndQuery : `${BASE}${pathAndQuery}`;
-  const res = await fetch(url, {
-    headers: { Authorization: `Bearer ${apiKey()}` },
-  });
+  // ⛔ Per-call timeout (added 2026-11-17). /v2/nfl/teams/{slug}/roster went
+  // from sub-second to ~21s per call that morning, and with no timeout one
+  // slow call could hang the whole capture past the device shell's 180s cap
+  // with nothing written. A timed-out call retries (counts against `retries`).
+  let res;
+  try {
+    res = await fetch(url, {
+      headers: { Authorization: `Bearer ${apiKey()}` },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+  } catch (err) {
+    if ((err.name === 'TimeoutError' || err.name === 'AbortError') && retries > 0) {
+      console.warn(`  [pff-api] timeout after ${REQUEST_TIMEOUT_MS / 1000}s on ${pathAndQuery} — retrying`);
+      return pffGet(pathAndQuery, { retries: retries - 1 });
+    }
+    throw err;
+  }
 
   const remaining = res.headers.get('x-ratelimit-remaining');
   const reset = res.headers.get('x-ratelimit-reset');

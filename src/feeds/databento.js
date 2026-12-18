@@ -119,6 +119,11 @@ function deriveEtfSpotByParity(rawContracts, now = Date.now()) {
   for (const c of rawContracts) {
     if (c.strike == null || !c.expiration || !c.contract_type) continue;
     if (c.bid == null || c.ask == null || c.bid <= 0 || c.ask <= 0 || c.ask < c.bid) continue;
+    // An expiry already past on the engine's clock (T ≤ 0 — every same-day expiry, since expiries count from
+    // midnight UTC) cannot carry the parity formula. Skip it BEFORE ranking: ranking it first let the tightest
+    // 0DTE pair win and then return null, dropping spot to the prev-close bridge on every same-day-expiry day
+    // (SPY daily, the weeklies on Fridays). Found by the liq-odds backtest, 2026-12-18.
+    if (!(yearFraction(now / 1000, new Date(c.expiration).getTime() / 1000) > 0)) continue;
     const key = `${c.strike}|${c.expiration}`;
     const slot = byStrikeExpiry.get(key) || {};
     if (c.contract_type === 'call') slot.call = c;

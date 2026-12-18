@@ -174,3 +174,21 @@ describe('calendar files are the site’s (parity)', () => {
     });
   }
 });
+
+describe('parity spot skips expiries already past (same-day expiry)', () => {
+  it('a tight same-day pair no longer blocks the spot', async () => {
+    const { __test__ } = await import('../src/feeds/databento.js');
+    const now = Date.parse('2026-12-17T15:00:00Z');
+    const raw = [
+      // same-day expiry: tightest book, but T ≤ 0
+      { strike: 600, expiration: '2026-12-17', contract_type: 'call', bid: 5.0, ask: 5.01 },
+      { strike: 600, expiration: '2026-12-17', contract_type: 'put', bid: 1.0, ask: 1.01 },
+      // next expiry: wider, valid
+      { strike: 600, expiration: '2026-12-19', contract_type: 'call', bid: 6.0, ask: 6.2 },
+      { strike: 600, expiration: '2026-12-19', contract_type: 'put', bid: 2.0, ask: 2.2 },
+    ];
+    const s = __test__.deriveEtfSpotByParity(raw, now);
+    expect(s).toBeGreaterThan(603);
+    expect(s).toBeLessThan(605);
+  });
+});

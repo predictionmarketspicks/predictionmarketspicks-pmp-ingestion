@@ -338,21 +338,55 @@ export function brier(ps, ys) {
   return ps.length ? s / ps.length : null;
 }
 
-/** Pool-adjacent-violators isotonic fit → piecewise-linear {x, y} on block means. */
+/**
+ * Pool-adjacent-violators isotonic fit → a compact piecewise-linear {x, y}. Ties are aggregated first (predictions
+ * rounded to 1e-4, weighted), and only the points where the curve changes are kept, so the map stays a few hundred
+ * points even with millions of rows (most of them at ~0).
+ */
 export function fitIsotonic(ps, ys) {
-  const idx = ps.map((p, i) => i).sort((a, b) => ps[a] - ps[b]);
+  const agg = new Map();
+  for (let i = 0; i < ps.length; i++) {
+    const k = Math.round(ps[i] * 1e4) / 1e4;
+    const a = agg.get(k) || { sy: 0, n: 0 };
+    a.sy += ys[i];
+    a.n += 1;
+    agg.set(k, a);
+  }
+  const pts = [...agg.entries()].sort((a, b) => a[0] - b[0]);
   const blocks = [];
-  for (const i of idx) {
-    blocks.push({ sx: ps[i], sy: ys[i], n: 1 });
+  for (const [x, a] of pts) {
+    blocks.push({ sx: x * a.n, sy: a.sy, n: a.n, lo: x, hi: x });
     while (blocks.length > 1 && blocks[blocks.length - 2].sy / blocks[blocks.length - 2].n > blocks[blocks.length - 1].sy / blocks[blocks.length - 1].n) {
       const b = blocks.pop();
-      const a = blocks[blocks.length - 1];
-      a.sx += b.sx;
-      a.sy += b.sy;
-      a.n += b.n;
+      const p = blocks[blocks.length - 1];
+      p.sx += b.sx;
+      p.sy += b.sy;
+      p.n += b.n;
+      p.hi = b.hi;
     }
   }
-  return { x: blocks.map((b) => b.sx / b.n), y: blocks.map((b) => b.sy / b.n) };
+  // Each block is flat on [lo, hi]; emit both ends so interpolation between blocks is linear, then drop repeats.
+  const x = [];
+  const y = [];
+  for (const b of blocks) {
+    const v = Number((b.sy / b.n).toFixed(6));
+    for (const xx of b.lo === b.hi ? [b.lo] : [b.lo, b.hi]) {
+      if (x.length && xx === x[x.length - 1]) continue;
+      x.push(xx);
+      y.push(v);
+    }
+  }
+  // Keep only change points (and the two ends) of runs with equal y.
+  const kx = [];
+  const ky = [];
+  for (let i = 0; i < x.length; i++) {
+    const keep = i === 0 || i === x.length - 1 || y[i] !== y[i - 1] || y[i] !== y[i + 1];
+    if (keep) {
+      kx.push(x[i]);
+      ky.push(y[i]);
+    }
+  }
+  return { x: kx, y: ky };
 }
 
 export function applyIso(m, p) {

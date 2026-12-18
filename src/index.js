@@ -40,6 +40,7 @@ import { listAllCommodities, listEnabledCommodities, afterHoursWakeMs } from './
 import { startFlowAlerts } from './engine/flow-alerts.js';
 import { refreshCalibrationMaps, calibrationStatus } from './engine/calibration.js';
 import { refreshEngineRules, engineRulesStatus } from './engine/engine-rules.js';
+import { startLiqOddsFeeds, startLiqOddsCalibrationRefresh, handleLiqOdds, liqOddsStatus } from './engine/liq-odds-service.js';
 import { applyOilMintGuard } from './engine/mint-guard.js';
 import { EXPIRATION_BURST_WINDOW_MS, BTC_STRIKE_COUNT_WARN } from './engine/thresholds.js';
 import {
@@ -971,6 +972,11 @@ async function bootstrapAll() {
   // calibrated_prob rather than a null that looks like "calibration is off".
   await bootstrapCalibration();
 
+  // Liquidation odds (site PERP_LIQUIDATION_ODDS U1): optional SPY/QQQ/IWM pollers + the calibration cache.
+  // Optional feeds — never required, so they cannot page the commodity engines.
+  startLiqOddsFeeds();
+  startLiqOddsCalibrationRefresh();
+
   // Pyth: dedupe symbols across enabled commodities, skip those without a
   // verified feed ID and the Yahoo-sourced ones (oil) since Pyth isn't used
   // for them. The poller logs a warning for unverified IDs and the engine
@@ -1225,8 +1231,14 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (url.pathname === '/internal/liq-odds') {
+    handleLiqOdds(req, res, url);
+    return;
+  }
+
   if (url.pathname === '/health') {
     const snap = snapshot();
+    snap.liqOdds = liqOddsStatus();
     const liveness = evaluateLiveness();
     snap.healthy = liveness.healthy;
     snap.liveness = {

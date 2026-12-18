@@ -61,6 +61,29 @@ LISTEN_PORT = int(os.environ.get("DATABENTO_SIDECAR_PORT", "9090"))
 # series currently lists, with a comfortable buffer.
 MAX_EXPIRY_DAYS = int(os.environ.get("DATABENTO_MAX_EXPIRY_DAYS", "60"))
 
+# Per-underlying expiry caps (site PERP_LIQUIDATION_ODDS U1). The index ETFs added for liquidation odds
+# (SPY/QQQ/IWM) keep expiries out to 35 days so a 30-day horizon is bracketed by two real expiries; the
+# commodity parents keep the global cap above, so their load does not change. Override with
+# DATABENTO_MAX_EXPIRY_DAYS_BY_SYMBOL="SPY:35,QQQ:35".
+def _parse_expiry_overrides(raw: str) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for part in (raw or "").split(","):
+        sym, _, days = part.partition(":")
+        if sym.strip() and days.strip().isdigit():
+            out[sym.strip().upper()] = int(days.strip())
+    return out
+
+
+MAX_EXPIRY_DAYS_BY_SYMBOL: dict[str, int] = _parse_expiry_overrides(
+    os.environ.get("DATABENTO_MAX_EXPIRY_DAYS_BY_SYMBOL") or "SPY:35,QQQ:35,IWM:35"
+)
+
+
+def _max_expiry_days(underlying: str | None) -> int:
+    if underlying:
+        return MAX_EXPIRY_DAYS_BY_SYMBOL.get(underlying.strip().upper(), MAX_EXPIRY_DAYS)
+    return MAX_EXPIRY_DAYS
+
 # 24h trade-volume window. Rolling sum keyed by (instrument_id) over deque
 # of (ts_ns, size). The bound here caps memory if a strike sees pathological
 # print rates — older entries get evicted lazily on read.
@@ -541,7 +564,7 @@ def _classify_instrument_drop(
     circuited at the SDK callback (single atomic set lookup).
     """
     days = _days_to_expiry(expiry_iso)
-    if days is None or days < 0 or days > MAX_EXPIRY_DAYS:
+    if days is None or days < 0 or days > _max_expiry_days(underlying):
         _drop_instrument.add(instrument_id)
         return
     if strike is None or strike <= 0 or not underlying:
@@ -586,7 +609,7 @@ def _reclassify_for_bounds(updated_underlyings: set[str]) -> None:
             # Only un-drop if the instrument was dropped for strike, not
             # expiry. Check expiry independently before re-admitting.
             days = _days_to_expiry(meta.get("expiration"))
-            if days is not None and 0 <= days <= MAX_EXPIRY_DAYS:
+            if days is not None and 0 <= days <= _max_expiry_days(underlying):
                 _drop_instrument.discard(iid)
                 removed += 1
     if added or removed:
@@ -700,6 +723,7 @@ class Handler(BaseHTTPRequestHandler):
                     "drop_filter_size": len(_drop_instrument),
                     "tracked_iids": len(_last_record_ns),
                     "max_expiry_days": MAX_EXPIRY_DAYS,
+                    "max_expiry_days_by_symbol": MAX_EXPIRY_DAYS_BY_SYMBOL,
                     "strike_bounds": {k: list(v) for k, v in _strike_bounds.items()},
                     "last_error": _counters["last_error"],
                     # B7: {et_date: {underlying: {"HH:MM" 15-min bucket: [quotes, trades]}}}, last 8 ET days.

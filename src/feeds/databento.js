@@ -66,12 +66,17 @@ const STRIKE_HI_FRAC = 1.30;
 const STRIKE_REPUSH_PCT = 0.02; // 2% drift — re-push when spot moves enough to shift bounds
 const _lastPushedSpot = new Map(); // underlying → spot used at last push
 
+// Liquidation-odds parents (site PERP_LIQUIDATION_ODDS U1): the index ETFs list far more strikes than the
+// commodity parents, so they keep ±25% of spot instead of the 70–130% band above.
+const STRIKE_FRACS_BY_UNDERLYING = { SPY: [0.75, 1.25], QQQ: [0.75, 1.25], IWM: [0.75, 1.25] };
+
 async function pushStrikeBounds(underlying, etfSpot) {
   if (!underlying || !(etfSpot > 0)) return;
   const prev = _lastPushedSpot.get(underlying);
   if (prev != null && Math.abs(etfSpot - prev) / prev < STRIKE_REPUSH_PCT) return;
-  const lo = etfSpot * STRIKE_LO_FRAC;
-  const hi = etfSpot * STRIKE_HI_FRAC;
+  const [loFrac, hiFrac] = STRIKE_FRACS_BY_UNDERLYING[underlying.toUpperCase()] ?? [STRIKE_LO_FRAC, STRIKE_HI_FRAC];
+  const lo = etfSpot * loFrac;
+  const hi = etfSpot * hiFrac;
   try {
     const res = await fetch(`${SIDECAR_BASE}/strike-bounds`, {
       method: 'POST',
@@ -306,8 +311,18 @@ async function pollOnce(underlying) {
       console.log(`[databento] ${underlying}: single-expiry chain (${filtered.length} contracts)`);
     }
 
+    // Newest quote timestamp across the parent's book — the liquidation-odds freshness gate (≤ 60 s) reads it.
+    let newestQuoteAt = null;
+    for (const c of rawContracts) {
+      const t = c.ts ? Date.parse(c.ts) : NaN;
+      if (Number.isFinite(t) && (newestQuoteAt == null || t > newestQuoteAt)) newestQuoteAt = t;
+    }
+
     chainCache.set(underlying, {
       fetchedAt: now,
+      newestQuoteAt,
+      spot: spotResolution.price,
+      spotSource: spotResolution.source,
       expirationDate,
       contracts: filtered,
     });

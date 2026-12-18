@@ -192,3 +192,31 @@ describe('parity spot skips expiries already past (same-day expiry)', () => {
     expect(s).toBeLessThan(605);
   });
 });
+
+describe('U5/U6 sampler pieces', () => {
+  it('leverage grid and barriers', async () => {
+    const m = await import('../src/engine/liq-odds-sampler.js');
+    expect(m.leverages(4.91)).toEqual([2, 4.9]);
+    expect(m.leverages(15.92)).toEqual([2, 5, 10, 15.9]);
+    // gold 10x long: mmr = 1.15/(15.92·1.3) → liq ≈ 4.8% below
+    expect(m.barrierPct('long', 10, 15.92, 1.3)).toBeCloseTo(-0.0482, 3);
+    expect(m.barrierPct('short', 10, 15.92, 1.3)).toBeGreaterThan(0);
+  });
+
+  it('matches the covering rung nearest the liquidation price', async () => {
+    const { matchRung } = await import('../src/engine/liq-odds-sampler.js');
+    const rungs = [{ strike: 40000 }, { strike: 42000 }, { strike: 44000 }];
+    expect(matchRung(rungs, 41000, 'long').strike).toBe(42000);
+    expect(matchRung(rungs, 43000, 'short').strike).toBe(42000);
+    expect(matchRung(rungs, 45000, 'long')).toBeNull();
+  });
+
+  it('paper side: ≥ 8 pp gap on the cheap side only', async () => {
+    const { paperSide } = await import('../src/engine/liq-odds-sampler.js');
+    expect(paperSide(0.4, 0.28, 0.3)).toMatchObject({ side: 'YES', price: 0.3 });
+    expect(paperSide(0.2, 0.3, 0.32)).toMatchObject({ side: 'NO' });
+    expect(paperSide(0.2, 0.3, 0.32).price).toBeCloseTo(0.7, 9);
+    expect(paperSide(0.35, 0.3, 0.32)).toBeNull();
+    expect(paperSide(0.5, null, null)).toBeNull();
+  });
+});

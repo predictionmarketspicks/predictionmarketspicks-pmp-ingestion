@@ -62,6 +62,11 @@ export function startLiqOddsCalibrationRefresh() {
   calTimer = setInterval(refreshLiqOddsCalibration, CAL_REFRESH_MS);
 }
 
+/** The active calibration row for a parent, or null (the sampler reads the same cache the endpoint serves from). */
+export function calibrationFor(parent) {
+  return calByParent.get(String(parent).toUpperCase()) ?? null;
+}
+
 export function liqOddsStatus() {
   return {
     extraParents: EXTRA_PARENTS,

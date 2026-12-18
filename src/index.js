@@ -41,6 +41,7 @@ import { startFlowAlerts } from './engine/flow-alerts.js';
 import { refreshCalibrationMaps, calibrationStatus } from './engine/calibration.js';
 import { refreshEngineRules, engineRulesStatus } from './engine/engine-rules.js';
 import { startLiqOddsFeeds, startLiqOddsCalibrationRefresh, handleLiqOdds, liqOddsStatus } from './engine/liq-odds-service.js';
+import { startLiqOddsSampler } from './engine/liq-odds-sampler.js';
 import { applyOilMintGuard } from './engine/mint-guard.js';
 import { EXPIRATION_BURST_WINDOW_MS, BTC_STRIKE_COUNT_WARN } from './engine/thresholds.js';
 import {
@@ -976,6 +977,8 @@ async function bootstrapAll() {
   // Optional feeds — never required, so they cannot page the commodity engines.
   startLiqOddsFeeds();
   startLiqOddsCalibrationRefresh();
+  // U5/U6: the 15-min track-record sampler + the paper lane (writes nothing off-session).
+  startLiqOddsSampler();
 
   // Pyth: dedupe symbols across enabled commodities, skip those without a
   // verified feed ID and the Yahoo-sourced ones (oil) since Pyth isn't used

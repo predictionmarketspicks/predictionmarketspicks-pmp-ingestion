@@ -542,106 +542,9 @@ export async function insertTailCandidates(rows) {
   return { count: data?.length ?? 0 };
 }
 
-// ---------- world_cup_market_snapshot (WC PR 3) ----------
-//
-// Append-only time series of WC market quotes from kalshi/polymarket/
-// draftkings (DK consensus via The Odds API). One row per (entity_id, kind,
-// platform) per scan. Engine runs every 30min; the table has no UNIQUE
-// constraint, so plain insert (not upsert). 30-day retention is enforced by
-// pg_cron jobid 75 (created in PR 1).
-//
-// Failures throw so the engine logs and the next 30min tick retries; a
-// missed snapshot is acceptable.
-export async function insertWorldCupMarketSnapshots(rows, { snapshotAt } = {}) {
-  if (!rows || rows.length === 0) return { count: 0 };
-  const stamp = snapshotAt || new Date().toISOString();
-  const stamped = rows.map((r) => ({ ...r, snapshot_at: stamp }));
-  const sb = getClient();
-  const { data, error } = await sb
-    .from('world_cup_market_snapshot')
-    .insert(stamped)
-    .select('id');
-  if (error) throw new Error(`world_cup_market_snapshot insert: ${error.message}`);
-  return { count: data?.length ?? 0 };
-}
-
-// ---------- world_cup_simulation_latest / world_cup_market_latest reads (PR 4) ----------
-//
-// PR 4 mispricing engine joins these two matviews. Both are kept fresh by
-// upstream writers: the nightly Python sim refreshes simulation_latest via
-// refresh_world_cup_latest_matviews(); the Fly engine refreshes market_latest
-// + mispricings_latest via refresh_world_cup_market_matviews() (companion
-// migration 20260506_wc_market_matview_refresh_rpc.sql).
-
-export async function fetchWcSimulationLatest() {
-  const sb = getClient();
-  const { data, error } = await sb
-    .from('world_cup_simulation_latest')
-    .select('entity_id, kind, sim_run_id, sim_pct, sim_american_odds, sim_ran_at, metadata');
-  if (error) throw new Error(`world_cup_simulation_latest read: ${error.message}`);
-  return data || [];
-}
-
-export async function fetchWcMarketLatest() {
-  const sb = getClient();
-  const { data, error } = await sb
-    .from('world_cup_market_latest')
-    .select(
-      'entity_id, kind, platform, ticker_or_id, yes_price_cents, volume_24h, price_change_24h_pp, liquidity, url, snapshot_at, as_of_age_seconds',
-    );
-  if (error) throw new Error(`world_cup_market_latest read: ${error.message}`);
-  return data || [];
-}
-
-// Append-only insert into world_cup_mispricings. One row per (entity, kind,
-// computed_at) — every tick is a distinct detection event. _latest matview
-// collapses by (entity_id, kind). 30-day TTL via pg_cron jobid created in
-// PR 1 schema migration.
-//
-// Failures throw — engine logs and skips the Discord/feed_performance side
-// effects so we don't double-post on a retry that succeeds writing later.
-export async function insertWcMispricings(rows) {
-  if (!rows || rows.length === 0) return { count: 0 };
-  const sb = getClient();
-  const { data, error } = await sb
-    .from('world_cup_mispricings')
-    .insert(rows)
-    .select('id');
-  if (error) throw new Error(`world_cup_mispricings insert: ${error.message}`);
-  return { count: data?.length ?? 0 };
-}
-
-// Refresh world_cup_market_latest + world_cup_mispricings_latest via the
-// security-definer RPC (companion migration). Sim-side matviews are owned by
-// the nightly Python sim and not touched here.
-export async function refreshWcMarketMatviews() {
-  const sb = getClient();
-  const { error } = await sb.rpc('refresh_world_cup_market_matviews');
-  if (error) throw new Error(`refresh_world_cup_market_matviews: ${error.message}`);
-  return { ok: true };
-}
-
-// Read top-N from world_cup_mispricings_latest, optionally filtered by tier
-// and ordered by abs_edge_pp desc. PR 5 widget payload writer reads
-// tier='STRONG' limit=5.
-export async function fetchWcMispricingsLatest({ tier, limit = 5 } = {}) {
-  const sb = getClient();
-  let q = sb
-    .from('world_cup_mispricings_latest')
-    .select(
-      'entity_id, kind, display_platform, sim_pct, market_pct, edge_pp, abs_edge_pp, tier, market_volume_24h, computed_at, metadata',
-    )
-    .order('abs_edge_pp', { ascending: false })
-    .limit(limit);
-  if (tier) q = q.eq('tier', tier);
-  const { data, error } = await q;
-  if (error) throw new Error(`world_cup_mispricings_latest read: ${error.message}`);
-  return data || [];
-}
-
 // Generic V2 widget_payloads upsert. Same envelope across the listed variants
-// (the renderer differentiates via ctx.variant). Used by the WC payload writer
-// (PR 5) and any future Fly-side V2 writer.
+// (the renderer differentiates via ctx.variant). Used by the Fly-side V2
+// writers (metals-15m, crypto-15m, fifteen-min-board).
 export async function upsertWidgetPayloads(slug, envelope, variants = ['hero', 'sidebar']) {
   if (!slug) throw new Error('widget_payloads: slug required');
   if (!envelope) throw new Error('widget_payloads: envelope required');
@@ -660,51 +563,8 @@ export async function upsertWidgetPayloads(slug, envelope, variants = ['hero', '
   return { count: rows.length };
 }
 
-// ---------- world_cup_results (Result Autofeed Phase 2) ----------
-//
-// Durable home for completed group-stage scores from the ESPN scan. Closes
-// "Lag A" — a settled match lands in the DB within one 30-min scan instead of
-// waiting on a human JSON commit + redeploy. Score + status only; the
-// hand-maintained JSON stays authoritative for editorial and wins on conflict
-// at read time (scripts/wc/results.py + the site overlay).
-//
-// handoffs/WC_RESULT_AUTOFEED_2026-06-18.md.
-
-// Which of these match_ids are ALREADY FT in the table? Used to debounce the
-// sim-rerun dispatch so only newly-settled matches fire it. On query failure we
-// return an empty Set → the upsert is still idempotent, but the dispatch may
-// fire an extra time (harmless; the workflow is concurrency-collapsed).
-export async function fetchExistingWcFtIds(ids) {
-  if (!ids || ids.length === 0) return new Set();
-  const sb = getClient();
-  const { data, error } = await sb
-    .from('world_cup_results')
-    .select('match_id')
-    .in('match_id', ids)
-    .eq('status', 'FT');
-  if (error) {
-    console.warn('[world_cup_results] existing-FT query failed:', error.message);
-    return new Set();
-  }
-  return new Set((data ?? []).map((r) => r.match_id));
-}
-
-// Idempotent upsert keyed on match_id. settled_at is intentionally omitted from
-// the row so it keeps its original insert default on every later re-upsert
-// (the first-settle timestamp must not drift). updated_at is bumped each write.
-export async function upsertWcResults(rows) {
-  if (!rows || rows.length === 0) return { count: 0 };
-  const sb = getClient();
-  const { data, error } = await sb
-    .from('world_cup_results')
-    .upsert(rows, { onConflict: 'match_id' })
-    .select('match_id');
-  if (error) throw new Error(`world_cup_results upsert: ${error.message}`);
-  return { count: data?.length ?? 0 };
-}
-
 // Write feed_performance rows for backtest scoring. feed_type chosen by caller
-// ('market_movers', 'commodity_edge', 'world_cup'). Errors are logged but not
+// ('market_movers', 'commodity_edge'). Errors are logged but not
 // thrown — a missed performance row doesn't block the user-facing Discord
 // post.
 export async function recordFeedPerformance(rows) {

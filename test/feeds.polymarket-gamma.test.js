@@ -217,12 +217,11 @@ describe('keepSportsGameRow — daily game coverage + noise gate', () => {
     expect(row.volume_24h_usdc).toBe(50000);
   });
 
-  it('keeps NBA / NHL / NFL / WC dated games', () => {
+  it('keeps NBA / NHL / NFL dated games', () => {
     for (const slug of [
       'nba-bos-nyk-2026-06-02',
       'nhl-edm-fla-2026-06-04',
       'nfl-kc-buf-2026-09-13',
-      'fifwc-usa-mex-2026-06-11',
     ]) {
       expect(keepSportsGameRow(gameMarket({ slug }), 2000), slug).not.toBeNull();
     }
@@ -239,8 +238,9 @@ describe('keepSportsGameRow — daily game coverage + noise gate', () => {
     }
   });
 
-  it('rejects dated games from non-arb leagues (tennis/esports/cricket)', () => {
+  it('rejects dated games from non-arb leagues (tennis/esports/cricket/World Cup)', () => {
     for (const slug of [
+      'fifwc-usa-mex-2026-06-11',
       'atp-djokovic-alcaraz-2026-05-31',
       'lol-t1-geng-2026-05-31',
       'cs2-navi-faze-2026-05-31',

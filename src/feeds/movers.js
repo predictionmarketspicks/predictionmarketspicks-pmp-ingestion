@@ -28,10 +28,9 @@ const KALSHI_REST_RETRY_DELAY_MS = Number(process.env.KALSHI_REST_RETRY_DELAY_MS
 
 // Single source of truth for what the macro engine ingests into
 // macro_market_snapshots. Curated 2026-05-15 — every series here has a
-// verified site/edge-fn consumer. Sports beyond KXNBAGAME, World Cup KXWC*,
-// and NFL future-pick series intentionally excluded:
+// verified site/edge-fn consumer. Sports beyond KXNBAGAME and NFL future-pick
+// series intentionally excluded:
 //   - KXNBAGAME → lib/api/draftkings-page.ts (DK NBA comparison)
-//   - World Cup → world_cup_market_snapshot table (separate writer)
 //   - NFL games → nfl_weekly_edges / Gridiron Edge pipeline (separate)
 //   - KXNFLMVP/KXNBAMVP/KXHEISMAN/etc → no consumer, retire
 // Add a series here ONLY when a consumer is shipping that reads it.

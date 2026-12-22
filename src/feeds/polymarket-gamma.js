@@ -42,7 +42,7 @@ export const POLY_TAG_ALLOWLIST = [
 
 // ── Sports daily-game coverage ───────────────────────────────────────────────
 // The top-N-by-volume pull above competes sports games against crypto/politics
-// for SNAPSHOT_LIMIT slots, so daily MLB/NBA/NHL/WC games below the global cut
+// for SNAPSHOT_LIMIT slots, so daily MLB/NBA/NHL games below the global cut
 // never get ingested — and the Kalshi↔Poly arb engine can't match what isn't
 // there. fetchSportsGameMarkets() pulls the full daily game slate directly off
 // Gamma's `games` tag (id 100639 — binary game-outcome markets ONLY; futures
@@ -52,10 +52,9 @@ export const POLY_TAG_ALLOWLIST = [
 const GAMES_TAG_ID = 100639;
 
 // Only the leagues the site arb engine actually matches (lib/arb SPORT_CONFIG:
-// MLB/NBA/NHL/NFL + FIFA World Cup). Storing other leagues' games would write
-// rows nothing consumes. WC slug prefix isn't final pre-tournament; cover the
-// observed FIFA variants.
-const ARB_LEAGUE_PREFIXES = new Set(['mlb', 'nba', 'nhl', 'nfl', 'wc', 'fifwc', 'fif']);
+// MLB/NBA/NHL/NFL). Storing other leagues' games would write rows nothing
+// consumes. (World Cup prefixes removed 2026-12-21 with the WC engine.)
+const ARB_LEAGUE_PREFIXES = new Set(['mlb', 'nba', 'nhl', 'nfl']);
 
 // Date-stamped game slug: <league>-<away>-<home>-YYYY-MM-DD (matches the PR #151
 // site matcher). The trailing date anchor rejects futures/props

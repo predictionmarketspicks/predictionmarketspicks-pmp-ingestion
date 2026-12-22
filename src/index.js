@@ -119,17 +119,6 @@ import {
   runGasSnapshotOnce,
   getGasSnapshotState,
 } from './engine/gas-snapshot.js';
-import {
-  bootstrapWcSnapshot,
-  stopWcSnapshot,
-  runWcSnapshotOnce,
-  getWcSnapshotState,
-  getWcEspnGames,
-  getWcMispricingsState,
-  getWcPayloadsState,
-  runWcPayloadsOnce,
-} from './engine/wc-snapshot.js';
-import { runWcMispricingsOnce } from './engine/wc-mispricings.js';
 import { bufferStats, sigmaAtInterval } from './engine/short-horizon-vol.js';
 import {
 
@@ -1335,10 +1324,6 @@ const server = http.createServer((req, res) => {
     }
     snap.engine.crypto_15m = getCrypto15mState();
     snap.engine.gas_snapshot = getGasSnapshotState();
-    snap.engine.wc_snapshot = getWcSnapshotState();
-    snap.engine.wc_espn = getWcEspnGames();
-    snap.engine.wc_mispricings = getWcMispricingsState();
-    snap.engine.wc_payloads = getWcPayloadsState();
     snap.engine.pair_discover = getPairDiscoverState();
     const status = liveness.healthy ? 200 : 503;
     res.writeHead(status, { 'content-type': 'application/json' });
@@ -1418,37 +1403,6 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  // Manual trigger — one WC snapshot scan across all four feeds. Useful for
-  // ops debugging and the post-merge soak window.
-  if (url.pathname === '/dev/wc') {
-    runWcSnapshotOnce()
-      .then((result) => {
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, ...result }));
-      })
-      .catch((err) => {
-        res.writeHead(500, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: err?.message || String(err) }));
-      });
-    return;
-  }
-
-  // PR 4 — manual mispricing trigger. Reads sim_latest × market_latest as-is
-  // (no fresh snapshot fetch) so it's safe to fire ad-hoc during the soak
-  // without blowing through the Odds API quota.
-  if (url.pathname === '/dev/wc-mispricings') {
-    runWcMispricingsOnce()
-      .then((result) => {
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, ...result }));
-      })
-      .catch((err) => {
-        res.writeHead(500, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: err?.message || String(err) }));
-      });
-    return;
-  }
-
   // Manual trigger for pair-discover — useful for verifying the LLM flow and
   // ANTHROPIC_API_KEY wiring without waiting for the 24h cadence. ?force=true
   // bypasses the lastRunAt short-circuit.
@@ -1458,21 +1412,6 @@ const server = http.createServer((req, res) => {
       .then((result) => {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ ok: true, ...result }));
-      })
-      .catch((err) => {
-        res.writeHead(500, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: err?.message || String(err) }));
-      });
-    return;
-  }
-
-  // PR 5 — manual payload-rebuild trigger. Pure read+upsert (no Kalshi /
-  // Polymarket fetches), safe to fire on demand for ops debugging.
-  if (url.pathname === '/dev/wc-payloads') {
-    runWcPayloadsOnce()
-      .then((result) => {
-        res.writeHead(result.ok === false ? 500 : 200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify(result));
       })
       .catch((err) => {
         res.writeHead(500, { 'content-type': 'application/json' });
@@ -1552,11 +1491,6 @@ bootstrapFifteenMinBoard();
 
 bootstrapGasSnapshot();
 
-// WC sunset 2026-07-24 — tournament over, all WC feeds dead. The snapshot loop
-// already early-returns on empty feeds; disabling the bootstrap stops the idle
-// 30-min tick entirely. Re-enable only if the World Cup pipeline is revived.
-// bootstrapWcSnapshot();
-
 bootstrapPairDiscover();
 
 // --- shutdown ---
@@ -1577,7 +1511,6 @@ async function shutdown(signal) {
   stopFifteenMinBoard();
   stopCrypto15m();
   stopGasSnapshot();
-  stopWcSnapshot();
   stopPairDiscover();
   stopKalshi();
   stopAllPyth();

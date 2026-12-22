@@ -60,6 +60,21 @@
 //             empty ticker list is never sent. Kill switch: METALS15M_CAPTURE_ENABLED=0.
 // The metals engine (engine/metals-15m.js) reads its live book from this socket
 // (getMetalsLiveTop); REST stays for window discovery, strike and fallback.
+//
+// ── ONE SUBSCRIPTION PER MARKET (BRAND_STATUS_ACTIONS_2026-12-22 U1, site repo) ──
+// The roll used to move the next window in with `update_subscription add_markets`. Measured
+// 2026-12-22 (three weekday rollovers, /health every 5 s + the Fly log): a market added that way
+// streams nothing once it opens — an empty pre-open snapshot or none, then no deltas and no
+// trades — until Kalshi drops the socket (1006) and the reconnect's fresh `subscribe` heals it.
+// 195 gaps in 14 days, 194 starting at a close, lasting until that random reconnect. A fresh
+// `subscribe` of a not-yet-open market DOES stream through its open (14:44:16 → 14:45 that day).
+// So every market now gets its own `subscribe` command (own sids) and a rolled-off market is
+// dropped with `unsubscribe` on its own sids; `update_subscription` is never sent. Belt and
+// braces: a live window with no stored row 45 s after its open is resubscribed by itself, and
+// /health → rolloverGapMs says, per series, how long the last open took to produce its first row.
+// Listed-only (metals): a failed listing call is retried within seconds (2 s, 4 s, 8 s), and if it
+// still fails the next window is subscribed by its constructed ticker while the series has a
+// window open; a refused subscribe is retried at the market's open.
 
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import WebSocket from 'ws';
@@ -342,14 +357,18 @@ export function windowPairs(seriesList, nowMs) {
 
 /**
  * Keep only the windows Kalshi has LISTED. `listedBySeries`: series → Set of market tickers, or
- * null when discovery failed for that series — then keep what is already subscribed and not yet
- * closed (no new subscriptions on a guess).
+ * null when discovery failed for that series (after its retries) — then keep what is already
+ * subscribed and not yet closed, and, while the series is in session (one of its subscribed
+ * windows is still open), the wanted windows by their constructed ticker: a 429 at the rollover
+ * must not cost the next window (U1b). Out of session (daily break, weekend) nothing is guessed.
  */
 export function filterListed(pairs, listedBySeries, current = new Map(), nowMs = Date.now()) {
+  const inSession = (series) => [...current.values()].some((c) => c.series === series && c.closeMs > nowMs);
   return pairs.filter((w) => {
     const listed = listedBySeries.get(w.series);
     if (listed) return listed.has(w.market);
-    return current.has(w.market) && w.closeMs > nowMs;
+    if (w.closeMs <= nowMs) return false;
+    return current.has(w.market) || inSession(w.series);
   });
 }
 
@@ -374,6 +393,14 @@ export function liveTopCents(book, connected) {
 const KALSHI_API_BASE = process.env.KALSHI_API_BASE || 'https://api.elections.kalshi.com/trade-api/v2';
 /** Listed-only recorders re-check listings this often while they hold fewer windows than wanted. */
 const LISTING_REFRESH_MS = 60_000;
+/** A failed listing call is retried after these waits before the series counts as unknown (U1b). */
+export const LISTING_RETRY_MS = [2_000, 4_000, 8_000];
+/** A live window with no stored row this long after its open is resubscribed (U1b self-heal). */
+export const RESUBSCRIBE_AFTER_OPEN_MS = 45_000;
+/** …at most this often per market. */
+const RESUBSCRIBE_EVERY_MS = 30_000;
+/** A refused subscribe is retried at most this many times (at the open, then every 30 s). */
+const SUBSCRIBE_RETRIES = 4;
 
 /** Market tickers listed for `series` closing in the next 40 min — the metals engine's own
  *  discovery shape (never `status=open&limit=200`). */
@@ -422,6 +449,10 @@ export function createFifteenMinCapture({
   label,
   healthPath,
   fetchListed = fetchListedTickers,
+  /** Test seams. Production: the real signed socket and a real wait. */
+  openSocket = () => new WebSocket(KALSHI_WS_URL, { headers: authHeaders('GET', KALSHI_WS_PATH) }),
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  listingRetryMs = LISTING_RETRY_MS,
 }) {
   const tag = `[${name}]`;
   const enabled = () => process.env[killSwitch] !== '0';
@@ -445,8 +476,14 @@ export function createFifteenMinCapture({
   /** market_ticker → { market, event, closeMs, series, commodity } for the subscribed set. */
   let windows = new Map();
   const books = new Map(); // market_ticker → book
-  const sids = new Map(); // channel → sid
+  /** market_ticker → { cmdId, sids: Map(channel → sid), attempts } — one subscription per market. */
+  const subs = new Map();
+  const cmdToMarket = new Map(); // subscribe command id → market_ticker
   const lastSeq = new Map(); // sid → seq
+  const retryTimers = new Map(); // market_ticker → timeout (refused subscribe, retried at the open)
+  /** market_ticker → ms of its first stored book row (rolloverGapMs). */
+  const firstRowAt = new Map();
+  const lastResubscribe = new Map(); // market_ticker → ms
 
   let bookBuf = [];
   let tradeBuf = []; // raw prints, aggregated at flush
@@ -476,6 +513,10 @@ export function createFifteenMinCapture({
     seqGapReconnects: 0,
     firstTouchWindows: 0,
     alerting: false,
+    /** series → { market, ms } for the last window that opened: open → first stored row; ms null = none all window. */
+    rolloverGapMs: {},
+    resubscribes: 0,
+    lastSubscribeError: null,
   };
 
   const eventOf = (market) => windows.get(market)?.event ?? market.replace(/-[^-]+$/, '');
@@ -486,22 +527,77 @@ export function createFifteenMinCapture({
     const listedBySeries = new Map();
     await Promise.all(
       seriesList.map(async ({ series }) => {
-        try {
-          listedBySeries.set(series, await fetchListed(series, nowMs));
-        } catch (err) {
-          listedBySeries.set(series, null);
-          stats.lastListingError = { at: new Date().toISOString(), series, message: String(err?.message || err).slice(0, 200) };
-          console.warn(`${tag} listing check failed for ${series}: ${stats.lastListingError.message}`);
+        for (let attempt = 0; ; attempt++) {
+          try {
+            listedBySeries.set(series, await fetchListed(series, nowMs));
+            return;
+          } catch (err) {
+            stats.lastListingError = { at: new Date().toISOString(), series, attempt: attempt + 1, message: String(err?.message || err).slice(0, 200) };
+            console.warn(`${tag} listing check failed for ${series} (try ${attempt + 1}): ${stats.lastListingError.message}`);
+            if (attempt >= listingRetryMs.length || stopRequested) {
+              listedBySeries.set(series, null);
+              return;
+            }
+            await sleep(listingRetryMs[attempt]);
+          }
         }
       }),
     );
-    return filterListed(pairs, listedBySeries, windows, nowMs);
+    return filterListed(pairs, listedBySeries, windows, Date.now());
   }
 
   // ── socket ──────────────────────────────────────────────────────────────────
 
   function send(obj) {
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+  }
+
+  /** Its own `subscribe` for one market — never `update_subscription add_markets` (see header). */
+  function subscribeMarket(market) {
+    if (!ws || ws.readyState !== WebSocket.OPEN || !windows.has(market)) return;
+    const prev = subs.get(market);
+    const id = ++cmdId;
+    cmdToMarket.set(id, market);
+    subs.set(market, { cmdId: id, sids: new Map(), attempts: prev?.attempts ?? 0 });
+    send({ id, cmd: 'subscribe', params: { channels: ['orderbook_delta', 'trade'], market_tickers: [market] } });
+  }
+
+  function unsubscribeMarket(market) {
+    const sub = subs.get(market);
+    subs.delete(market);
+    const t = retryTimers.get(market);
+    if (t) clearTimeout(t);
+    retryTimers.delete(market);
+    if (!sub) return;
+    cmdToMarket.delete(sub.cmdId);
+    const ids = [...sub.sids.values()];
+    for (const sid of ids) lastSeq.delete(sid);
+    if (ids.length) send({ id: ++cmdId, cmd: 'unsubscribe', params: { sids: ids } });
+  }
+
+  /** Drop and re-subscribe one market: a fresh snapshot, without touching the other markets. */
+  function resubscribeMarket(market, why) {
+    stats.resubscribes += 1;
+    console.warn(`${tag} resubscribing ${market} (${why})`);
+    const book = books.get(market);
+    if (book) { book.yes.clear(); book.no.clear(); book.ready = false; }
+    unsubscribeMarket(market);
+    subscribeMarket(market);
+  }
+
+  /** A refused subscribe: retry at the market's open (+2 s), then every 30 s, a few times. */
+  function retrySubscribeLater(market) {
+    const w = windows.get(market);
+    const sub = subs.get(market);
+    if (!w || !sub || retryTimers.has(market)) return;
+    sub.attempts += 1;
+    if (sub.attempts > SUBSCRIBE_RETRIES) return;
+    const openMs = w.closeMs - WINDOW_MS;
+    const delay = Math.max(5_000, openMs + ROLL_DELAY_MS - Date.now(), sub.attempts > 1 ? 30_000 : 0);
+    retryTimers.set(market, setTimeout(() => {
+      retryTimers.delete(market);
+      if (windows.has(market)) subscribeMarket(market);
+    }, delay));
   }
 
   function scheduleReconnect(reason) {
@@ -522,7 +618,10 @@ export function createFifteenMinCapture({
       ws = null;
     }
     stats.wsConnected = false;
-    sids.clear();
+    subs.clear();
+    cmdToMarket.clear();
+    for (const t of retryTimers.values()) clearTimeout(t);
+    retryTimers.clear();
     lastSeq.clear();
     for (const b of books.values()) b.ready = false;
   }
@@ -556,7 +655,7 @@ export function createFifteenMinCapture({
       }
       stats.idle = false;
 
-      ws = new WebSocket(KALSHI_WS_URL, { headers: authHeaders('GET', KALSHI_WS_PATH) });
+      ws = openSocket();
       ws.on('open', () => {
         reconnectAttempts = 0;
         stats.wsConnected = true;
@@ -566,7 +665,7 @@ export function createFifteenMinCapture({
           goIdle();
           return;
         }
-        send({ id: ++cmdId, cmd: 'subscribe', params: { channels: ['orderbook_delta', 'trade'], market_tickers: [...windows.keys()] } });
+        for (const m of windows.keys()) subscribeMarket(m);
         console.log(`${tag} subscribed orderbook_delta+trade on ${[...windows.keys()].join(', ')}`);
       });
       ws.on('message', onMessage);
@@ -592,12 +691,29 @@ export function createFifteenMinCapture({
       return;
     }
     if (m.type === 'subscribed' && m.msg?.channel) {
-      sids.set(m.msg.channel, m.msg.sid);
+      const market = cmdToMarket.get(m.id);
+      const sub = market ? subs.get(market) : null;
+      if (sub && sub.cmdId === m.id) {
+        sub.sids.set(m.msg.channel, m.msg.sid);
+        sub.attempts = 0;
+      } else if (m.id == null) {
+        // Kalshi echoes the command id (docs.kalshi.com/websockets); if it ever stops, keep the stream.
+        console.warn(`${tag} subscribed without an id`, JSON.stringify(m).slice(0, 200));
+      } else {
+        // An answer to a subscription we already dropped: let go of it rather than leak a stream.
+        send({ id: ++cmdId, cmd: 'unsubscribe', params: { sids: [m.msg.sid] } });
+      }
       return;
     }
+    if (m.type === 'unsubscribed' || m.type === 'ok') return;
     if (m.type === 'error') {
-      console.warn(`${tag} error message`, JSON.stringify(m).slice(0, 300));
+      const market = cmdToMarket.get(m.id);
+      console.warn(`${tag} error message${market ? ` for ${market}` : ''}`, JSON.stringify(m).slice(0, 300));
       setFeedStatus(feedTag, { lastError: JSON.stringify(m).slice(0, 240) });
+      if (market) {
+        stats.lastSubscribeError = { at: new Date().toISOString(), market, message: JSON.stringify(m.msg ?? m).slice(0, 200) };
+        retrySubscribeLater(market);
+      }
       return;
     }
     // A gap in a subscription's seq means the local book may be wrong. Rebuild from
@@ -662,7 +778,13 @@ export function createFifteenMinCapture({
     const want = new Set(pair.map((w) => w.market));
     const drop = [...windows.keys()].filter((m) => !want.has(m));
     const add = pair.filter((w) => !windows.has(w.market));
+    const before = windows;
     windows = new Map(pair.map((w) => [w.market, w]));
+    const noteMissedOpen = (m) => {
+      const w = before.get(m);
+      // A window that opened and closed without one stored row: the whole window was a gap.
+      if (w && w.closeMs <= Date.now() && !firstRowAt.has(m)) stats.rolloverGapMs[w.series] = { market: m, ms: null };
+    };
     for (const m of drop) {
       books.delete(m);
       lastBookBucket.delete(m);
@@ -672,12 +794,15 @@ export function createFifteenMinCapture({
       touchState.delete(m);
     }
     for (const w of add) books.set(w.market, emptyBook());
-    if (!ws || sids.size === 0) return; // not connected: connect() subscribes the new pair
-    for (const sid of sids.values()) {
-      // add before delete, so a subscription is never left holding nothing
-      if (add.length) send({ id: ++cmdId, cmd: 'update_subscription', params: { sids: [sid], market_tickers: add.map((w) => w.market), action: 'add_markets' } });
-      if (drop.length) send({ id: ++cmdId, cmd: 'update_subscription', params: { sids: [sid], market_tickers: drop, action: 'delete_markets' } });
+    for (const m of drop) {
+      noteMissedOpen(m);
+      firstRowAt.delete(m);
+      lastResubscribe.delete(m);
     }
+    if (!ws || !stats.wsConnected) return; // not connected: connect() subscribes the new pair
+    // Each market its own subscribe; add before dropping (U1b — never update_subscription).
+    for (const w of add) subscribeMarket(w.market);
+    for (const m of drop) unsubscribeMarket(m);
     if (add.length || drop.length) console.log(`${tag} rolled: +${add.map((w) => w.market).join(',')} −${drop.join(',')}`);
   }
 
@@ -716,6 +841,15 @@ export function createFifteenMinCapture({
       // Only the live window: the next one is subscribed to pre-warm its book, but it
       // cannot trade before it opens.
       if (observedMs < w.closeMs - WINDOW_MS || observedMs >= w.closeMs) continue;
+      const openMs = w.closeMs - WINDOW_MS;
+      // Self-heal: a live window that has stored nothing 45 s after its open gets a fresh subscribe.
+      if (!firstRowAt.has(w.market) && observedMs - openMs >= RESUBSCRIBE_AFTER_OPEN_MS && stats.wsConnected) {
+        const last = lastResubscribe.get(w.market) ?? 0;
+        if (observedMs - last >= RESUBSCRIBE_EVERY_MS) {
+          lastResubscribe.set(w.market, observedMs);
+          resubscribeMarket(w.market, `no row ${Math.round((observedMs - openMs) / 1000)}s after open`);
+        }
+      }
       const book = books.get(w.market);
       if (!book?.ready) continue;
       const tau = w.closeMs - observedMs;
@@ -742,7 +876,13 @@ export function createFifteenMinCapture({
       if (bucket == null) continue;
       lastBookBucket.set(w.market, bucket);
       const row = bookRow(w, book, bucket * BOOK_EVERY_MS, spot);
-      if (row) bookBuf.push(row);
+      if (row) {
+        bookBuf.push(row);
+        if (!firstRowAt.has(w.market)) {
+          firstRowAt.set(w.market, bucket * BOOK_EVERY_MS);
+          stats.rolloverGapMs[w.series] = { market: w.market, ms: Math.max(0, bucket * BOOK_EVERY_MS - openMs) };
+        }
+      }
     }
   }
 
@@ -871,6 +1011,9 @@ export function createFifteenMinCapture({
       buffered: { book: bookBuf.length, prints: tradeBuf.length, tradeRetry: tradeRetry.length },
       droppedRows: stats.droppedRows,
       seqGapReconnects: stats.seqGapReconnects,
+      rolloverGapMs: stats.rolloverGapMs,
+      resubscribes: stats.resubscribes,
+      lastSubscribeError: stats.lastSubscribeError,
       firstTouchWindows: stats.firstTouchWindows,
       pendingFirstTouch: touchBuf.length,
       ...(lock ? { lock: { ...lockHealth(), pending: lockBuf.length } } : {}),
@@ -923,7 +1066,7 @@ export function createFifteenMinCapture({
     teardown();
   }
 
-  return { start, stop, getHealth, getLiveFirstTouch, getLiveTop };
+  return { start, stop, getHealth, getLiveFirstTouch, getLiveTop, _test: { connect, reconcile, roll, sampleOnce, onMessage: (o) => onMessage(Buffer.from(JSON.stringify(o))) } };
 }
 
 // ── the two recorders ─────────────────────────────────────────────────────────

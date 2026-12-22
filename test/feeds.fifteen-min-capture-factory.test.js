@@ -67,16 +67,24 @@ describe('windowPairs + filterListed', () => {
     expect(filterListed(pairs, none)).toEqual([]);
   });
 
-  it('on a failed listing call keeps only what is already subscribed and still open', () => {
+  it('on a failed listing call keeps what is subscribed and, while in session, the next window by its constructed ticker (U1b)', () => {
     const current = new Map([[pairs[2].market, pairs[2]]]);
     const listed = new Map([['KXGOLD15M', new Set([pairs[0].market, pairs[1].market])], ['KXSILVER15M', null]]);
     expect(filterListed(pairs, listed, current, now).map((w) => w.market)).toEqual([
       pairs[0].market,
       pairs[1].market,
       pairs[2].market,
+      pairs[3].market, // a 429 no longer costs silver's next window
     ]);
-    // after its close it is dropped
-    expect(filterListed(pairs, listed, current, pairs[2].closeMs).map((w) => w.market)).not.toContain(pairs[2].market);
+    // after its close it is dropped, and with nothing of silver open the series is out of session: no guess
+    const after = filterListed(pairs, listed, current, pairs[2].closeMs).map((w) => w.market);
+    expect(after).not.toContain(pairs[2].market);
+    expect(after).not.toContain(pairs[3].market);
+  });
+
+  it('a failed listing with nothing subscribed for the series guesses nothing (daily break, weekend)', () => {
+    const listed = new Map([['KXGOLD15M', null], ['KXSILVER15M', null]]);
+    expect(filterListed(pairs, listed, new Map(), now)).toEqual([]);
   });
 
   it('anyLiveWindow is true only inside a subscribed window', () => {

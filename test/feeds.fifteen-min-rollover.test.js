@@ -1,8 +1,9 @@
 // BRAND_STATUS_ACTIONS_2026-12-22 U1b (site repo): the next 15-minute window must stream after a rollover.
-// Measured cause: a market added with `update_subscription add_markets` streamed nothing once it opened,
-// until a random socket drop. Every market now has its own `subscribe`; a roll never sends
-// update_subscription; a 429 on the listing at the rollover still subscribes the next window; a live
-// window that stores nothing 45 s after its open is resubscribed by itself.
+// Measured cause: subscriptions added to an aged connection (update_subscription, and — corrected after the
+// first deploy — a plain per-market subscribe too) stream nothing once their market opens; what a fresh
+// connection subscribes in its first seconds does. So every roll is a fresh connection; a 429 on the listing at
+// the rollover still subscribes the next window; a live window silent 45 s after its open gets a fresh
+// connection (at most once a minute); update_subscription is never sent.
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import WebSocket from 'ws';
 import { createFifteenMinCapture, fifteenMinTicker, METALS_CAPTURE_SERIES } from '../src/feeds/kalshi-btc15m.js';
@@ -33,6 +34,7 @@ function fakeSocket() {
 const GOLD = [{ series: 'KXGOLD15M', commodity: 'gold' }];
 const tick = (series, closeIso) => fifteenMinTicker(series, Date.parse(closeIso)).market;
 const subscribes = (sock) => sock.sent.filter((c) => c.cmd === 'subscribe').map((c) => c.params.market_tickers);
+const flush = async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); };
 
 afterEach(() => vi.useRealTimers());
 
@@ -61,20 +63,22 @@ describe('rollover (U1b)', () => {
     expect(calls).toBe(1 + 4); // first call + 3 retries
     const next = tick('KXGOLD15M', '2026-12-22T14:30:00Z');
     expect(rec.getHealth().markets).toEqual([tick('KXGOLD15M', '2026-12-22T14:15:00Z'), next]);
-    expect(subscribes(sock).at(-1)).toEqual([next]);
+    // a fresh connection subscribes the new pair, the constructed next window included
+    await flush();
+    sock.fire('open');
+    expect(subscribes(sock).slice(-2)).toEqual([[tick('KXGOLD15M', '2026-12-22T14:15:00Z')], [next]]);
     expect(sock.sent.some((c) => c.cmd === 'update_subscription')).toBe(false);
-    // the closed window is dropped with unsubscribe on its own sid
-    expect(sock.sent.find((c) => c.cmd === 'unsubscribe')?.params.sids).toEqual([1]);
     rec.stop();
   });
 
-  it('bitcoin (always-on) rolls with subscribe/unsubscribe, never update_subscription', async () => {
+  it('bitcoin (always-on) rolls onto a fresh connection, never update_subscription', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(Date.parse('2026-12-22T14:10:00Z'));
     const sock = fakeSocket();
+    let opened = 0;
     const rec = createFifteenMinCapture({
       name: 'b', feedTag: 't_btc', seriesList: [{ series: 'KXBTC15M', commodity: 'btc' }], killSwitch: 'T_BTC_OFF', label: 'B', healthPath: 'b',
-      openSocket: () => sock,
+      openSocket: () => { opened += 1; return sock; },
     });
     await rec._test.connect();
     sock.fire('open');
@@ -84,18 +88,22 @@ describe('rollover (U1b)', () => {
       { ...fifteenMinTicker('KXBTC15M', Date.parse('2026-12-22T14:30:00Z')), closeMs: Date.parse('2026-12-22T14:30:00Z'), series: 'KXBTC15M', commodity: 'btc' },
       { ...fifteenMinTicker('KXBTC15M', Date.parse('2026-12-22T14:45:00Z')), closeMs: Date.parse('2026-12-22T14:45:00Z'), series: 'KXBTC15M', commodity: 'btc' },
     ]);
-    expect(subscribes(sock).at(-1)).toEqual(['KXBTC15M-26DEC220945-45']);
+    await flush();
+    expect(opened).toBe(2);
+    sock.fire('open');
+    expect(subscribes(sock).slice(-2)).toEqual([['KXBTC15M-26DEC220930-30'], ['KXBTC15M-26DEC220945-45']]);
     expect(sock.sent.some((c) => c.cmd === 'update_subscription')).toBe(false);
     rec.stop();
   });
 
-  it('a live window with no stored row 45 s after its open is resubscribed; rolloverGapMs reports the open', async () => {
+  it('a live window with no stored row 45 s after its open gets a fresh connection; rolloverGapMs reports the open', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(Date.parse('2026-12-22T14:15:00Z'));
     const sock = fakeSocket();
+    let opened = 0;
     const rec = createFifteenMinCapture({
       name: 'h', feedTag: 't_heal', seriesList: [{ series: 'KXBTC15M', commodity: 'btc' }], killSwitch: 'T_HEAL_OFF', label: 'H', healthPath: 'h',
-      openSocket: () => sock,
+      openSocket: () => { opened += 1; return sock; },
     });
     await rec._test.connect();
     sock.fire('open');
@@ -106,10 +114,17 @@ describe('rollover (U1b)', () => {
     rec._test.onMessage({ type: 'orderbook_snapshot', sid: 7, seq: 1, msg: { market_ticker: live } });
     vi.setSystemTime(Date.parse('2026-12-22T14:15:46Z'));
     rec._test.sampleOnce();
-    expect(sock.sent.find((c) => c.cmd === 'unsubscribe')?.params.sids).toEqual([7]);
+    await flush();
+    expect(opened).toBe(2);
+    expect(rec.getHealth().resubscribes).toBe(1);
+    sock.fire('open');
     const again = sock.sent.filter((c) => c.cmd === 'subscribe' && c.params.market_tickers[0] === live);
     expect(again).toHaveLength(2);
-    expect(rec.getHealth().resubscribes).toBe(1);
+    // a second silent second does not open another connection inside the minute
+    vi.setSystemTime(Date.parse('2026-12-22T14:15:47Z'));
+    rec._test.sampleOnce();
+    await flush();
+    expect(opened).toBe(2);
     // the fresh snapshot carries the book → the first row is stored and the gap is reported
     rec._test.onMessage({ id: again[1].id, type: 'subscribed', msg: { channel: 'orderbook_delta', sid: 9 } });
     rec._test.onMessage({ type: 'orderbook_snapshot', sid: 9, seq: 1, msg: { market_ticker: live, yes_dollars_fp: [['0.40', '10']], no_dollars_fp: [['0.55', '12']] } });

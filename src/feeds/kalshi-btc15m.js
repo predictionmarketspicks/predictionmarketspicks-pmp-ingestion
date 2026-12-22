@@ -72,6 +72,12 @@
 // dropped with `unsubscribe` on its own sids; `update_subscription` is never sent. Belt and
 // braces: a live window with no stored row 45 s after its open is resubscribed by itself, and
 // /health → rolloverGapMs says, per series, how long the last open took to produce its first row.
+// ⚠️ CORRECTION, same day (deployed 5244ee8, watched the 11:30 ET rollover): a per-market `subscribe`
+// sent on a connection that has been open a while does not stream either — the 11:45 window,
+// subscribed at boot 12 min before its open, sent nothing at its open, and a resubscribe 45 s in
+// sent nothing. What streams is what a connection subscribes in its first seconds (every reconnect
+// today, and the boot). So each ROLL is a fresh connection (teardown → connect with the new pair),
+// and the self-heal is a fresh connection too, at most once a minute.
 // Listed-only (metals): a failed listing call is retried within seconds (2 s, 4 s, 8 s), and if it
 // still fails the next window is subscribed by its constructed ticker while the series has a
 // window open; a refused subscribe is retried at the market's open.
@@ -517,6 +523,7 @@ export function createFifteenMinCapture({
     rolloverGapMs: {},
     resubscribes: 0,
     lastSubscribeError: null,
+    lastFreshConnection: null,
   };
 
   const eventOf = (market) => windows.get(market)?.event ?? market.replace(/-[^-]+$/, '');
@@ -575,14 +582,25 @@ export function createFifteenMinCapture({
     if (ids.length) send({ id: ++cmdId, cmd: 'unsubscribe', params: { sids: ids } });
   }
 
-  /** Drop and re-subscribe one market: a fresh snapshot, without touching the other markets. */
+  /** Tear the socket down and subscribe `pair` (default: the current windows) on a new one. */
+  function freshConnection(why, pair = null) {
+    if (stopRequested) return;
+    stats.lastFreshConnection = { at: new Date().toISOString(), why };
+    connect(pair ?? [...windows.values()]).catch((err) => {
+      console.warn(`${tag} fresh connection failed (${why})`, err?.message || err);
+      scheduleReconnect('fresh connection failed');
+    });
+  }
+
+  /** Self-heal: a silent live window gets a fresh connection (a resubscribe on the old one does not stream). */
+  let lastHealAt = 0;
   function resubscribeMarket(market, why) {
+    const now = Date.now();
+    if (now - lastHealAt < 60_000) return;
+    lastHealAt = now;
     stats.resubscribes += 1;
-    console.warn(`${tag} resubscribing ${market} (${why})`);
-    const book = books.get(market);
-    if (book) { book.yes.clear(); book.no.clear(); book.ready = false; }
-    unsubscribeMarket(market);
-    subscribeMarket(market);
+    console.warn(`${tag} fresh connection for ${market} (${why})`);
+    freshConnection(`heal ${market}`);
   }
 
   /** A refused subscribe: retry at the market's open (+2 s), then every 30 s, a few times. */
@@ -632,12 +650,12 @@ export function createFifteenMinCapture({
     setFeedStatus(feedTag, { connected: false, lastError: 'idle: no window listed' });
   }
 
-  async function connect() {
+  async function connect(pairOverride = null) {
     if (stopRequested || connecting) return;
     connecting = true;
     try {
       teardown();
-      const pair = listedOnly ? await resolvePairs() : windowPairs(seriesList, Date.now());
+      const pair = pairOverride ?? (listedOnly ? await resolvePairs() : windowPairs(seriesList, Date.now()));
       if (stopRequested) return;
       windows = new Map(pair.map((w) => [w.market, w]));
       for (const m of [...books.keys()]) if (!windows.has(m)) books.delete(m);
@@ -799,10 +817,10 @@ export function createFifteenMinCapture({
       firstRowAt.delete(m);
       lastResubscribe.delete(m);
     }
-    if (!ws || !stats.wsConnected) return; // not connected: connect() subscribes the new pair
-    // Each market its own subscribe; add before dropping (U1b — never update_subscription).
-    for (const w of add) subscribeMarket(w.market);
-    for (const m of drop) unsubscribeMarket(m);
+    if (!ws) return; // not connected: connect() subscribes the new pair
+    // A fresh connection per roll (see the header correction): subscriptions added to an aged
+    // connection do not stream once their market opens.
+    if (add.length || drop.length) freshConnection('roll', pair);
     if (add.length || drop.length) console.log(`${tag} rolled: +${add.map((w) => w.market).join(',')} −${drop.join(',')}`);
   }
 
@@ -1013,6 +1031,7 @@ export function createFifteenMinCapture({
       seqGapReconnects: stats.seqGapReconnects,
       rolloverGapMs: stats.rolloverGapMs,
       resubscribes: stats.resubscribes,
+      lastFreshConnection: stats.lastFreshConnection,
       lastSubscribeError: stats.lastSubscribeError,
       firstTouchWindows: stats.firstTouchWindows,
       pendingFirstTouch: touchBuf.length,

@@ -3,6 +3,7 @@ import { HARD_SUPPRESS_FLAGS } from '../src/engine/commodity-base.js';
 import {
   classifyFlagCounts,
   ceilingsFor,
+  shareCeilingsFor,
   minSnapshotsPerDay,
   EXPECTED_FLAGS_FOR_TEST,
   CEILINGS_FOR_TEST,
@@ -50,7 +51,8 @@ describe('soak passes normal operation', () => {
   };
   for (const [commodity, counts] of Object.entries(REAL_TODAY)) {
     it(`${commodity}: today's real flag counts pass`, () => {
-      expect(classifyFlagCounts(counts, { ceilings: ceilingsFor(commodity) })).toEqual([]);
+      // bitcoin's 254 came from a ~720-row day (35%); the share ceiling reads it against that total.
+      expect(classifyFlagCounts(counts, { ceilings: ceilingsFor(commodity), shareCeilings: shareCeilingsFor(commodity), totalRows: 720 })).toEqual([]);
     });
   }
 
@@ -79,15 +81,16 @@ describe('soak still fails a genuine fault', () => {
   });
 
   it('kalshi_no_book far above any observed day still fails, per commodity', () => {
-    // bitcoin's 90-day max is 281; the metals' is 19.
-    expect(classifyFlagCounts({ kalshi_no_book: 500 }, { ceilings: ceilingsFor('bitcoin') })).toHaveLength(1);
-    expect(classifyFlagCounts({ kalshi_no_book: 100 }, { ceilings: ceilingsFor('gold') })).toHaveLength(1);
+    // bitcoin is judged as a share of the day's rows (max 38.2% over 11-10 to 12-24); the metals by count (max 19).
+    expect(classifyFlagCounts({ kalshi_no_book: 700 }, { ceilings: ceilingsFor('bitcoin'), shareCeilings: shareCeilingsFor('bitcoin'), totalRows: 1400 })).toHaveLength(1);
+    expect(classifyFlagCounts({ kalshi_no_book: 100 }, { ceilings: ceilingsFor('gold'), shareCeilings: shareCeilingsFor('gold'), totalRows: 120 })).toHaveLength(1);
   });
 
-  it('a normal bitcoin day does NOT fail the metals ceiling by accident', () => {
-    // The bug the per-commodity override exists for: 254 is ordinary for
-    // bitcoin and a 13x anomaly for gold. One number cannot mean both.
-    expect(classifyFlagCounts({ kalshi_no_book: 254 }, { ceilings: ceilingsFor('bitcoin') })).toEqual([]);
+  it('a normal bitcoin day does NOT fail, at either cadence', () => {
+    // 12-14: 449 of 1,449 rows (31%) after the after-hours read; 11-12: 219 of 634 (35%) before it.
+    // The old fixed 300 failed the first; the share passes both. 254 is still a 13x anomaly for gold.
+    expect(classifyFlagCounts({ kalshi_no_book: 449 }, { ceilings: ceilingsFor('bitcoin'), shareCeilings: shareCeilingsFor('bitcoin'), totalRows: 1449 })).toEqual([]);
+    expect(classifyFlagCounts({ kalshi_no_book: 219 }, { ceilings: ceilingsFor('bitcoin'), shareCeilings: shareCeilingsFor('bitcoin'), totalRows: 634 })).toEqual([]);
     expect(classifyFlagCounts({ kalshi_no_book: 254 }, { ceilings: ceilingsFor('gold') })).toHaveLength(1);
   });
 

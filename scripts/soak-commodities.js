@@ -146,9 +146,28 @@ const UNEXPECTED_FLAG_CEILINGS = {
   kalshi_thin_book_large_edge: 25,
   smile_kalshi_diverged:       10,
 };
-const CEILING_OVERRIDES = {
-  bitcoin: { kalshi_no_book: 300 },
+const CEILING_OVERRIDES = {};
+
+/**
+ * Per-flag ceilings as a SHARE of the day's rows, for engines whose daily row
+ * count moves with cadence. Where a flag has a share ceiling, the count ceiling
+ * does not apply to it.
+ *
+ * bitcoin kalshi_no_book (2026-12-24): the fixed 300/day ceiling went red on
+ * 9 of 10 days from 12-14 because the after-hours read (fa10654, 12-09) took
+ * bitcoin from ~550 rows a day to ~1,400, nights and weekends included. The
+ * no-book SHARE did not move: 23-36% a day across 11-10 to 12-24, max 38.2%.
+ * 42% sits above that max, the same "above the worst ordinary day" rule as the
+ * count ceilings, and still catches a real break in Kalshi's books.
+ */
+const SHARE_CEILINGS = {
+  bitcoin: { kalshi_no_book: 0.42 },
 };
+export const SHARE_CEILINGS_FOR_TEST = SHARE_CEILINGS;
+
+export function shareCeilingsFor(commodity) {
+  return SHARE_CEILINGS[commodity] ?? {};
+}
 
 // Exported for the vocabulary test — it must read the SAME objects the checker
 // uses, not a copy, or the test drifts from the thing it is guarding.
@@ -200,10 +219,18 @@ export function evaluateSmile(ivs, { minRatio = MIN_SMILE_RATIO_DEFAULT } = {}) 
 export function classifyFlagCounts(flagCounts, {
   expected = EXPECTED_FLAGS,
   ceilings = UNEXPECTED_FLAG_CEILINGS,
+  shareCeilings = {},
+  totalRows = null,
 } = {}) {
   const violations = [];
   for (const [flag, count] of Object.entries(flagCounts || {})) {
     if (expected.has(flag)) continue;
+    const shareCeiling = shareCeilings[flag];
+    if (shareCeiling != null && totalRows > 0) {
+      const share = count / totalRows;
+      if (share > shareCeiling) violations.push({ flag, count, share, shareCeiling, totalRows });
+      continue;
+    }
     const ceiling = ceilings[flag] ?? 0;
     if (count > ceiling) violations.push({ flag, count, ceiling });
   }
@@ -297,8 +324,21 @@ async function checkCommodity(client, commodity, snapshotDate) {
     for (const r of flagRows || []) {
       flagCounts[r.quality_flag] = (flagCounts[r.quality_flag] || 0) + 1;
     }
-    for (const v of classifyFlagCounts(flagCounts, { ceilings: ceilingsFor(commodity) })) {
-      failures.push(`${v.flag}=${v.count} > ${v.ceiling}`);
+    const shareCeilings = shareCeilingsFor(commodity);
+    let totalRows = null;
+    if (Object.keys(shareCeilings).length > 0) {
+      const { count, error: totalErr } = await client
+        .from('commodity_edge_signals')
+        .select('*', { count: 'exact', head: true })
+        .eq('commodity', commodity)
+        .eq('snapshot_date', snapshotDate);
+      if (totalErr) failures.push(`total_query: ${totalErr.message}`);
+      else totalRows = count;
+    }
+    for (const v of classifyFlagCounts(flagCounts, { ceilings: ceilingsFor(commodity), shareCeilings, totalRows })) {
+      failures.push(v.shareCeiling != null
+        ? `${v.flag}=${v.count}/${v.totalRows} (${(100 * v.share).toFixed(1)}%) > ${(100 * v.shareCeiling).toFixed(0)}%`
+        : `${v.flag}=${v.count} > ${v.ceiling}`);
     }
   }
 

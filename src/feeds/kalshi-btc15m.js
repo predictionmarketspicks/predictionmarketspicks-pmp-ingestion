@@ -451,12 +451,17 @@ export function createFifteenMinCapture({
   lock = false,
   listedOnly = false,
   trackLoopLag = false,
+  /** BTC_MAKER_BUCKETS U2 (site repo, 2026-12-26): the `trade` channel on its own socket. A book seq gap tears the
+   *  book socket down (~65 an hour on bitcoin, more on busy weekdays) and every print in that reconnect was lost —
+   *  tape coverage 37–75% on weekdays, 97–100% on weekends. The tape socket never reconnects for a book gap. */
+  separateTape = false,
   tapeStaleMs = TAPE_STALE_MS,
   label,
   healthPath,
   fetchListed = fetchListedTickers,
   /** Test seams. Production: the real signed socket and a real wait. */
   openSocket = () => new WebSocket(KALSHI_WS_URL, { headers: authHeaders('GET', KALSHI_WS_PATH) }),
+  openTapeSocket = openSocket,
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
   listingRetryMs = LISTING_RETRY_MS,
 }) {
@@ -517,6 +522,11 @@ export function createFifteenMinCapture({
     lastFlushError: null,
     droppedRows: 0,
     seqGapReconnects: 0,
+    tapeConnected: false,
+    tapeOpens: 0,
+    tapePrints: 0,
+    lastTapeOpen: null,
+    lastTapeError: null,
     firstTouchWindows: 0,
     alerting: false,
     /** series → { market, ms } for the last window that opened: open → first stored row; ms null = none all window. */
@@ -566,7 +576,7 @@ export function createFifteenMinCapture({
     const id = ++cmdId;
     cmdToMarket.set(id, market);
     subs.set(market, { cmdId: id, sids: new Map(), attempts: prev?.attempts ?? 0 });
-    send({ id, cmd: 'subscribe', params: { channels: ['orderbook_delta', 'trade'], market_tickers: [market] } });
+    send({ id, cmd: 'subscribe', params: { channels: separateTape ? ['orderbook_delta'] : ['orderbook_delta', 'trade'], market_tickers: [market] } });
   }
 
   function unsubscribeMarket(market) {
@@ -629,6 +639,90 @@ export function createFifteenMinCapture({
     }, delay);
   }
 
+  // ── the tape socket (separateTape) ──────────────────────────────────────────
+  // Follows the window set, never the book: reopened only when the windows change (a roll or a reconnect across a
+  // boundary — a fresh connection, per the 12-22 finding), when it closes, or when it has been silent 5 minutes
+  // while windows are live. A book seq gap never touches it.
+  let tapeWs = null;
+  let tapeKey = '';
+  let tapeTimer = null;
+  let tapeAttempts = 0;
+  let tapeLastMsgAt = 0;
+  const TAPE_SILENT_MS = 5 * 60_000;
+
+  function closeTape() {
+    if (tapeTimer) clearTimeout(tapeTimer);
+    tapeTimer = null;
+    if (tapeWs) {
+      tapeWs.removeAllListeners();
+      try { tapeWs.close(); } catch { /* ignore */ }
+      tapeWs = null;
+    }
+    stats.tapeConnected = false;
+    tapeKey = '';
+  }
+
+  function openTape(markets, why) {
+    closeTape();
+    if (stopRequested || !markets.length) return;
+    tapeKey = markets.join(',');
+    stats.tapeOpens += 1;
+    stats.lastTapeOpen = { at: new Date().toISOString(), why };
+    const sock = openTapeSocket();
+    tapeWs = sock;
+    tapeLastMsgAt = Date.now();
+    sock.on('open', () => {
+      if (tapeWs !== sock) return;
+      tapeAttempts = 0;
+      stats.tapeConnected = true;
+      for (const m of markets) {
+        sock.send(JSON.stringify({ id: ++cmdId, cmd: 'subscribe', params: { channels: ['trade'], market_tickers: [m] } }));
+      }
+    });
+    sock.on('message', (raw) => { if (tapeWs === sock) onTapeMessage(raw); });
+    sock.on('close', () => {
+      if (tapeWs !== sock) return;
+      tapeWs = null;
+      stats.tapeConnected = false;
+      scheduleTape('closed');
+    });
+    sock.on('error', (err) => { stats.lastTapeError = String(err?.message || err).slice(0, 200); });
+  }
+
+  function scheduleTape(why) {
+    if (stopRequested || tapeTimer) return;
+    tapeAttempts += 1;
+    const delay = Math.min(30_000, 500 * 2 ** tapeAttempts) + Math.floor(Math.random() * 250);
+    tapeTimer = setTimeout(() => {
+      tapeTimer = null;
+      openTape([...windows.keys()], why);
+    }, delay);
+  }
+
+  /** Reopen the tape socket when the window set changed (or it is gone); otherwise leave it streaming. */
+  function syncTape(why) {
+    if (!separateTape) return;
+    const key = [...windows.keys()].join(',');
+    if (!key) { closeTape(); return; }
+    if (key === tapeKey && (tapeWs || tapeTimer)) return;
+    openTape([...windows.keys()], why);
+  }
+
+  function onTapeMessage(raw) {
+    let m;
+    try { m = JSON.parse(raw.toString()); } catch { return; }
+    tapeLastMsgAt = Date.now();
+    if (m.type === 'error') {
+      stats.lastTapeError = JSON.stringify(m).slice(0, 200);
+      return;
+    }
+    if (m.type !== 'trade' || !m.msg) return;
+    const w = windows.get(m.msg.market_ticker);
+    if (!w) return;
+    const row = tradeRow(m.msg, eventOf, w.commodity ?? COMMODITY);
+    if (row) { tradeBuf.push(row); stats.tapePrints += 1; }
+  }
+
   function teardown() {
     if (ws) {
       ws.removeAllListeners();
@@ -645,6 +739,7 @@ export function createFifteenMinCapture({
   }
 
   function goIdle() {
+    closeTape();
     if (!stats.idle) console.log(`${tag} nothing listed — socket closed until a window is listed`);
     stats.idle = true;
     setFeedStatus(feedTag, { connected: false, lastError: 'idle: no window listed' });
@@ -672,6 +767,7 @@ export function createFifteenMinCapture({
         return;
       }
       stats.idle = false;
+      syncTape('windows');
 
       ws = openSocket();
       ws.on('open', () => {
@@ -1029,6 +1125,7 @@ export function createFifteenMinCapture({
       buffered: { book: bookBuf.length, prints: tradeBuf.length, tradeRetry: tradeRetry.length },
       droppedRows: stats.droppedRows,
       seqGapReconnects: stats.seqGapReconnects,
+      ...(separateTape ? { tape: { connected: stats.tapeConnected, opens: stats.tapeOpens, prints: stats.tapePrints, lastOpen: stats.lastTapeOpen, lastError: stats.lastTapeError, silentMs: tapeWs ? Date.now() - tapeLastMsgAt : null } } : {}),
       rolloverGapMs: stats.rolloverGapMs,
       resubscribes: stats.resubscribes,
       lastFreshConnection: stats.lastFreshConnection,
@@ -1062,6 +1159,7 @@ export function createFifteenMinCapture({
     sampleTimer = setInterval(sampleOnce, 1000);
     flushTimer = setInterval(() => { flush(); }, FLUSH_MS);
     watchdogTimer = setInterval(() => {
+      if (separateTape && tapeWs && windows.size && Date.now() - tapeLastMsgAt > TAPE_SILENT_MS) openTape([...windows.keys()], 'silent');
       if (loopLag) { loopLagLastMinP99 = Math.round(loopLag.percentile(99) / 1e6); loopLag.reset(); }
       watchdog();
     }, 60_000);
@@ -1083,9 +1181,10 @@ export function createFifteenMinCapture({
     if (reconnectTimer) clearTimeout(reconnectTimer);
     sampleTimer = flushTimer = watchdogTimer = refreshTimer = rollTimer = reconnectTimer = null;
     teardown();
+    closeTape();
   }
 
-  return { start, stop, getHealth, getLiveFirstTouch, getLiveTop, _test: { connect, reconcile, roll, sampleOnce, onMessage: (o) => onMessage(Buffer.from(JSON.stringify(o))) } };
+  return { start, stop, getHealth, getLiveFirstTouch, getLiveTop, _test: { connect, reconcile, roll, sampleOnce, onMessage: (o) => onMessage(Buffer.from(JSON.stringify(o))), flush, bufferedPrints: () => tradeBuf.length } };
 }
 
 // ── the two recorders ─────────────────────────────────────────────────────────
@@ -1098,6 +1197,7 @@ const btc = createFifteenMinCapture({
   spotAt: (ms) => getPubSpot1s(ms),
   lock: true,
   trackLoopLag: true,
+  separateTape: process.env.BTC15M_TAPE_SOCKET !== '0',
   label: 'KXBTC15M',
   healthPath: 'crypto15m.book1s',
 });

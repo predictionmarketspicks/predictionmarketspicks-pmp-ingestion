@@ -487,6 +487,21 @@ export function stopPolymarketUsUpdown() {
   state.started = false;
 }
 
+/**
+ * The bitcoin 5m and 15m windows open right now whose market slug is known — the trade tape's subscription
+ * (feeds/polymarket-us-trades.js, BTC_MAKER_BUCKETS U4). Empty before the first sample resolves a slug.
+ */
+export function currentBtcMarkets(nowMs = Date.now()) {
+  const out = [];
+  for (const [k, w] of windows) {
+    const [coin, horizon, start] = k.split('|');
+    const startMs = Number(start);
+    if (coin !== 'btc' || !w.marketSlug) continue;
+    if (nowMs >= startMs && nowMs < startMs + HORIZON_MS[horizon]) out.push({ slug: w.marketSlug, horizon });
+  }
+  return out.sort((a, b) => a.slug.localeCompare(b.slug));
+}
+
 export function getPolymarketUsUpdownHealth() {
   return { enabled: ENABLED, ...state, timer: undefined, sweepTimer: undefined, openWindows: windows.size, pendingRolls: pendingRolls.size, buffered: buffer.length };
 }

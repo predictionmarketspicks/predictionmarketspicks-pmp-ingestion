@@ -22,6 +22,7 @@ import { startCoinbaseWs } from './feeds/coinbase-ws.js';
 import { startKalshiBtc15m, getBook1sHealth, startMetals15mCapture, getMetals15mCaptureHealth } from './feeds/kalshi-btc15m.js';
 import { startWtiReleaseRecorder } from './feeds/kalshi-wti15m-release.js';
 import { startPolymarketUsUpdown, getPolymarketUsUpdownHealth } from './feeds/polymarket-us-updown.js';
+import { startPolyUsTradeTape, getPolyUsTradeTapeHealth } from './feeds/polymarket-us-trades.js';
 import { startPolymarketUsHorizonDetector } from './feeds/polymarket-us-horizon-detector.js';
 import { startCfBenchmarks, stopCfBenchmarks, isCfArmed, cfHealth, CF_SOURCE_TAG } from './feeds/cfbenchmarks.js';
 // isOptionsMarketOpen still lives in massive.js (pure utility, no provider
@@ -1031,6 +1032,7 @@ async function bootstrapAll() {
   // Polymarket US 5m/15m Up/Down book + the permanent 5m ledger (the site's 5-Minute Board).
   // Not a required feed. POLY_US_UPDOWN_ENABLED=0 to switch off.
   startPolymarketUsUpdown();
+  startPolyUsTradeTape(); // idle until POLYUS_TAPE_KEY_ID / POLYUS_TAPE_SECRET_KEY are set (BTC_MAKER_BUCKETS U4)
   // W3-lite: tells #bot-logs the first time Polymarket US lists a new up/down horizon (30m / 4h filed for
   // no earlier than 2026-11-03). Hourly census read, not a required feed. POLY_US_HORIZON_DETECTOR_ENABLED=0 off.
   startPolymarketUsHorizonDetector();
@@ -1254,6 +1256,7 @@ const server = http.createServer((req, res) => {
     // listed, socket closed on purpose) and `liveSince`.
     snap.metals15mCapture = getMetals15mCaptureHealth();
     snap.polyUsUpdown = getPolymarketUsUpdownHealth();
+    snap.polyUsTrades = getPolyUsTradeTapeHealth();
     snap.engine = {
       env: ENGINE_ENV,
       // Which commit is actually serving. Cheap, and its absence turned a

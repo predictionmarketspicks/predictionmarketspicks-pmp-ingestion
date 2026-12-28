@@ -15,6 +15,7 @@ import {
   applyRead,
   buildEnvelope,
   msUntilTurnover,
+  orderDue,
   runFifteenMinBoardOnce,
   __test__,
 } from '../src/engine/fifteen-min-board.js';
@@ -191,6 +192,41 @@ describe('one pass', () => {
     expect(calls).toBeLessThanOrEqual(4);
     expect(r.attempted).toBe(calls);
     expect(__test__.state.pausedUntil).toBeGreaterThan(Date.now());
+  });
+
+  it('orderDue: never-attempted first, then oldest attempt; ties keep list order', () => {
+    const st = { A: { lastAttemptAt: 300 }, B: { lastAttemptAt: 100 }, D: { lastAttemptAt: 100 } };
+    expect(orderDue(['A', 'B', 'C', 'D', 'E'], st)).toEqual(['C', 'E', 'B', 'D', 'A']);
+  });
+
+  it('a 429 budget shorter than the list still reaches every series (no starved tail)', async () => {
+    // Kalshi allows 13 reads, then answers 429 for the rest of the pass — the shape seen on
+    // 2026-12-28. Every listed series is due again each pass, as it is at the 15 s cadence.
+    const BUDGET = 13;
+    let t = Date.parse('2026-12-28T14:00:00Z');
+    for (let pass = 0; pass < 6; pass++) {
+      t += 15_000;
+      __test__.state.pausedUntil = 0;
+      let used = 0;
+      await runFifteenMinBoardOnce({
+        now: t,
+        forceAll: true,
+        fetcher: async () => {
+          used += 1;
+          if (used > BUDGET) {
+            const err = new Error('kalshi HTTP 429');
+            err.status = 429;
+            err.retryAfter = '1';
+            throw err;
+          }
+          return [live];
+        },
+        writer: async () => {},
+        sleep: noSleep,
+      });
+    }
+    const read = FIFTEEN_MIN_BOARD_SERIES.filter((s) => __test__.state.series[s]?.fetched_at != null);
+    expect(read).toHaveLength(FIFTEEN_MIN_BOARD_SERIES.length);
   });
 
   it('a pass where nothing is due still writes (as_of advances)', async () => {

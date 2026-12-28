@@ -124,6 +124,22 @@ export function isDue(entry, now, forceAll = false) {
 }
 
 /**
+ * The order a pass reads its due series in: longest since its last attempt first, never-attempted
+ * first of all; ties keep list order. Until 2026-12-28 a pass read in list order, and a 429 ends
+ * the pass, so when Kalshi cut passes short the same head of the list was read every 15 s and the
+ * tail never was: after the 10:10Z restart that day 12 of 30 series (Brent, five FX pairs, the
+ * index and rate series) went 4 h without one read, at ~13 reads a pass. Oldest-first gives every
+ * series a turn whatever the budget; a short budget stretches the refresh, it no longer drops series.
+ */
+export function orderDue(due, seriesState) {
+  const at = (t) => seriesState[t]?.lastAttemptAt ?? -Infinity;
+  return due
+    .map((t, i) => ({ t, i, at: at(t) }))
+    .sort((x, y) => (x.at === y.at ? x.i - y.i : x.at < y.at ? -1 : 1))
+    .map((x) => x.t);
+}
+
+/**
  * Fold one read into the series entry. A success replaces the markets (an empty list
  * is a real answer — nothing listed). A 404 is Kalshi's answer for a series with
  * nothing listed (the site's isNoListing), so it is stored as `[]` too. Any other
@@ -191,9 +207,9 @@ async function readSeries(ticker, now, fetcher) {
 }
 
 /**
- * Fetch every due series (≤ 4 in flight, starts ≥ 100 ms apart), then write the row
- * ONCE. A 429 pauses the rest of the pass for its Retry-After; series not read keep
- * their last entry. Injectable `fetcher`/`writer`/`sleep` for tests.
+ * Fetch every due series, longest-waiting first (orderDue; ≤ 4 in flight, starts ≥ 250 ms
+ * apart), then write the row ONCE. A 429 pauses the rest of the pass for its Retry-After;
+ * series not read keep their last entry and go to the front of the next pass. Injectable `fetcher`/`writer`/`sleep` for tests.
  */
 export async function runFifteenMinBoardOnce({
   now = Date.now(),
@@ -206,7 +222,7 @@ export async function runFifteenMinBoardOnce({
   state.passes += 1;
   state.lastRunAt = new Date(now).toISOString();
 
-  const due = FIFTEEN_MIN_BOARD_SERIES.filter((t) => isDue(state.series[t], now, forceAll));
+  const due = orderDue(FIFTEEN_MIN_BOARD_SERIES.filter((t) => isDue(state.series[t], now, forceAll)), state.series);
   let attempted = 0;
   let succeeded = 0;
 

@@ -1,0 +1,91 @@
+// 2026-12-28: the recorded bitcoin book ran 7–10 minutes behind the market with no gap, no error and a tight
+// spread, because the raw delta stream queues when the market outruns it. Pinned here: the book is subscribed
+// conflated; Kalshi's seq-bearing `ok` replies are not gaps; a late book is neither stored nor served.
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import WebSocket from 'ws';
+import { createFifteenMinCapture, fifteenMinTicker, BOOK_MAX_LAG_MS, BOOK_UPDATE_INTERVAL_MS } from '../src/feeds/kalshi-btc15m.js';
+
+vi.mock('../src/delivery/supabase.js', () => ({
+  insertFifteenMinBookRows: vi.fn(async () => {}),
+  insertFifteenMinTrades: vi.fn(async () => {}),
+  insertFifteenMinFirstTouch: vi.fn(async () => {}),
+  insertBtc15mLockObs: vi.fn(async () => {}),
+}));
+vi.mock('../src/delivery/discord.js', () => ({ postBotLog: vi.fn(async () => {}) }));
+
+function fakeSocket() {
+  const handlers = {};
+  const sock = {
+    readyState: WebSocket.OPEN, sent: [],
+    send: (s) => sock.sent.push(JSON.parse(s)),
+    on: (ev, fn) => { handlers[ev] = fn; },
+    removeAllListeners: () => {}, close: () => {},
+    fire: (ev, ...a) => handlers[ev]?.(...a),
+  };
+  return sock;
+}
+
+const NOW = Date.parse('2026-12-28T18:00:10Z');
+const live = fifteenMinTicker('KXBTC15M', Date.parse('2026-12-28T18:15:00Z')).market;
+
+async function recorder() {
+  vi.useFakeTimers();
+  vi.setSystemTime(NOW);
+  const socks = [];
+  const rec = createFifteenMinCapture({
+    name: 'lag', feedTag: 't_lag', seriesList: [{ series: 'KXBTC15M', commodity: 'btc' }], killSwitch: 'T_LAG_OFF', label: 'L', healthPath: 'l',
+    openSocket: () => { const s = fakeSocket(); socks.push(s); return s; },
+  });
+  await rec._test.connect();
+  socks[0].fire('open');
+  return { rec, socks };
+}
+const snapshot = (sentAt, seq = 1) => ({
+  type: 'orderbook_snapshot', sid: 1, seq, sending_ts_ms: sentAt,
+  msg: { market_ticker: live, yes_dollars_fp: [['0.6000', '10.00']], no_dollars_fp: [['0.3900', '10.00']] },
+});
+afterEach(() => vi.useRealTimers());
+
+describe('book delay', () => {
+  it('every book subscribe asks for the conflated feed', async () => {
+    const { rec, socks } = await recorder();
+    const subs = socks[0].sent.filter((c) => c.cmd === 'subscribe');
+    expect(subs).toHaveLength(2);
+    for (const c of subs) expect(c.params.update_interval_ms).toBe(BOOK_UPDATE_INTERVAL_MS);
+    rec.stop();
+  });
+
+  it("an `ok` reply uses up a seq: 1 → ok 2,3,4 → 5 is not a gap, a real hole still is", async () => {
+    const { rec } = await recorder();
+    rec._test.onMessage(snapshot(NOW));
+    for (const seq of [2, 3, 4]) rec._test.onMessage({ type: 'ok', id: 100 + seq, sid: 1, seq, msg: { market_tickers: [live] } });
+    const delta = (seq) => ({ type: 'orderbook_delta', sid: 1, seq, sending_ts_ms: NOW, msg: { market_ticker: live, side: 'yes', price_dollars: '0.6000', delta_fp: '1.00' } });
+    rec._test.onMessage(delta(5));
+    expect(rec.getHealth().seqGapReconnects).toBe(0);
+    rec._test.onMessage(delta(7));
+    expect(rec.getHealth().seqGapReconnects).toBe(1);
+    rec.stop();
+  });
+
+  it('a current book is stored and served', async () => {
+    const { rec, socks } = await recorder();
+    rec._test.onMessage(snapshot(NOW - 800));
+    rec._test.sampleOnce();
+    expect(rec.getHealth()).toMatchObject({ bookLagMs: 800, laggedSamples: 0, buffered: { book: 1 } });
+    expect(rec.getLiveTop(live)).toMatchObject({ yesBid: 60, yesAsk: 61 });
+    expect(socks).toHaveLength(1);
+    rec.stop();
+  });
+
+  it('a late book is a gap, not a price: nothing stored or served, one fresh connection', async () => {
+    const { rec, socks } = await recorder();
+    rec._test.onMessage(snapshot(NOW - BOOK_MAX_LAG_MS - 1));
+    expect(rec.getLiveTop(live)).toBeNull();
+    rec._test.sampleOnce();
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+    expect(rec.getHealth()).toMatchObject({ laggedSamples: 1, resubscribes: 1, buffered: { book: 0 } });
+    expect(socks).toHaveLength(2);
+    expect(rec.getHealth().bookLagMs).toBeNull(); // the new connection starts clean
+    rec.stop();
+  });
+});

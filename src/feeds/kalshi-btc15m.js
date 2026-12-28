@@ -81,6 +81,16 @@
 // Listed-only (metals): a failed listing call is retried within seconds (2 s, 4 s, 8 s), and if it
 // still fails the next window is subscribed by its constructed ticker while the series has a
 // window open; a refused subscribe is retried at the market's open.
+//
+// ── THE BOOK IS CONFLATED, AND ITS DELAY IS WATCHED (2026-12-28) ──
+// The raw delta stream reaches us at about 500 messages a second at most. When the market makes more, the rest
+// queue on the connection: measured on this machine 12-28 6:50 PM ET, 17.7 s behind after 45 s. No seq gap, no
+// error, a tight spread — just an old book. By mid-window it was 7–10 minutes old (12-27 6 PM → 12-28 4:30 PM ET,
+// recorded mid 12–26¢ off the trade tape). `update_interval_ms: 1000` sends the net change per level once a second:
+// a tenth of the messages, p99 under 1 s behind. It loses nothing here — the sampler reads once a second. A book
+// more than BOOK_MAX_LAG_MS behind is never stored or served, and gets a fresh connection.
+// Kalshi keeps ONE sid per channel per connection, and the `ok` that answers each further `subscribe` takes a seq
+// on it. Skipping those read as a gap and reconnected (523 times on metals in 9 h).
 
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import WebSocket from 'ws';
@@ -403,6 +413,10 @@ const LISTING_REFRESH_MS = 60_000;
 export const LISTING_RETRY_MS = [2_000, 4_000, 8_000];
 /** A live window with no stored row this long after its open is resubscribed (U1b self-heal). */
 export const RESUBSCRIBE_AFTER_OPEN_MS = 45_000;
+/** Kalshi's conflation interval for the book (0, 100 or 1000). Matches the 1 s sampler. */
+export const BOOK_UPDATE_INTERVAL_MS = 1_000;
+/** A book this far behind Kalshi's own send time is not a current price: not stored, not served. */
+export const BOOK_MAX_LAG_MS = 5_000;
 /** …at most this often per market. */
 const RESUBSCRIBE_EVERY_MS = 30_000;
 /** A refused subscribe is retried at most this many times (at the open, then every 30 s). */
@@ -509,6 +523,9 @@ export function createFifteenMinCapture({
   let loopLag = null;
   let loopLagLastMinP99 = null;
   let flushing = false;
+  /** Kalshi's send time → our receipt, for the newest book message on this connection. */
+  let bookLagMs = null;
+  const bookLagging = () => bookLagMs != null && bookLagMs > BOOK_MAX_LAG_MS;
 
   const stats = {
     wsConnected: false,
@@ -532,6 +549,7 @@ export function createFifteenMinCapture({
     /** series → { market, ms } for the last window that opened: open → first stored row; ms null = none all window. */
     rolloverGapMs: {},
     resubscribes: 0,
+    laggedSamples: 0, // sampled seconds not used because the book was behind
     lastSubscribeError: null,
     lastFreshConnection: null,
   };
@@ -576,7 +594,7 @@ export function createFifteenMinCapture({
     const id = ++cmdId;
     cmdToMarket.set(id, market);
     subs.set(market, { cmdId: id, sids: new Map(), attempts: prev?.attempts ?? 0 });
-    send({ id, cmd: 'subscribe', params: { channels: separateTape ? ['orderbook_delta'] : ['orderbook_delta', 'trade'], market_tickers: [market] } });
+    send({ id, cmd: 'subscribe', params: { channels: separateTape ? ['orderbook_delta'] : ['orderbook_delta', 'trade'], market_tickers: [market], update_interval_ms: BOOK_UPDATE_INTERVAL_MS } });
   }
 
   function unsubscribeMarket(market) {
@@ -735,6 +753,7 @@ export function createFifteenMinCapture({
     for (const t of retryTimers.values()) clearTimeout(t);
     retryTimers.clear();
     lastSeq.clear();
+    bookLagMs = null;
     for (const b of books.values()) b.ready = false;
   }
 
@@ -819,7 +838,7 @@ export function createFifteenMinCapture({
       }
       return;
     }
-    if (m.type === 'unsubscribed' || m.type === 'ok') return;
+    if (m.type === 'unsubscribed') return;
     if (m.type === 'error') {
       const market = cmdToMarket.get(m.id);
       console.warn(`${tag} error message${market ? ` for ${market}` : ''}`, JSON.stringify(m).slice(0, 300));
@@ -845,6 +864,9 @@ export function createFifteenMinCapture({
     }
     const msg = m.msg;
     if (!msg) return;
+    if (m.sending_ts_ms != null && (m.type === 'orderbook_snapshot' || m.type === 'orderbook_delta')) {
+      bookLagMs = Math.max(0, Date.now() - m.sending_ts_ms);
+    }
     if (m.type === 'orderbook_snapshot') {
       const b = books.get(msg.market_ticker);
       if (b) applySnapshot(b, msg);
@@ -966,6 +988,12 @@ export function createFifteenMinCapture({
       }
       const book = books.get(w.market);
       if (!book?.ready) continue;
+      // A late book is a gap, not a price.
+      if (bookLagging()) {
+        stats.laggedSamples += 1;
+        resubscribeMarket(w.market, `book ${Math.round(bookLagMs / 1000)}s behind`);
+        continue;
+      }
       const tau = w.closeMs - observedMs;
       // First-touch at 1-second resolution, in memory. `fromOpen` = we saw this window
       // within 5s of its open; a window joined mid-way never writes a "first" touch.
@@ -1100,9 +1128,9 @@ export function createFifteenMinCapture({
     return { from_open: st.fromOpen, yes: obj(st.ft.yes), no: obj(st.ft.no) };
   }
 
-  /** Live top of book in cents for a subscribed market, or null (socket down / book not ready). */
+  /** Live top of book in cents for a subscribed market, or null (socket down, book not ready or behind). */
   function getLiveTop(market) {
-    return liveTopCents(books.get(market), stats.wsConnected);
+    return liveTopCents(books.get(market), stats.wsConnected && !bookLagging());
   }
 
   function getHealth() {
@@ -1128,6 +1156,8 @@ export function createFifteenMinCapture({
       ...(separateTape ? { tape: { connected: stats.tapeConnected, opens: stats.tapeOpens, prints: stats.tapePrints, lastOpen: stats.lastTapeOpen, lastError: stats.lastTapeError, silentMs: tapeWs ? Date.now() - tapeLastMsgAt : null } } : {}),
       rolloverGapMs: stats.rolloverGapMs,
       resubscribes: stats.resubscribes,
+      bookLagMs,
+      laggedSamples: stats.laggedSamples,
       lastFreshConnection: stats.lastFreshConnection,
       lastSubscribeError: stats.lastSubscribeError,
       firstTouchWindows: stats.firstTouchWindows,

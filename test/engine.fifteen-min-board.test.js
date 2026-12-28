@@ -2,7 +2,7 @@
 // (handoffs/FIFTEEN_MIN_BOARD_ENGINE_FEED_2026-10-07.md §4 A3). Every guard is shown
 // firing on a planted bad input next to its clean control.
 
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   FIFTEEN_MIN_BOARD_SERIES,
   SLIM_FIELDS,
@@ -39,6 +39,7 @@ const live = {
 };
 
 beforeEach(() => __test__.reset());
+afterEach(() => vi.useRealTimers());
 
 describe('whitelist', () => {
   it('a raw market carrying settle fields is written with exactly the whitelist keys', () => {
@@ -203,9 +204,13 @@ describe('one pass', () => {
     // Kalshi allows 13 reads, then answers 429 for the rest of the pass — the shape seen on
     // 2026-12-28. Every listed series is due again each pass, as it is at the 15 s cadence.
     const BUDGET = 13;
+    // Reads are stamped with Date.now(), so the clock itself must move: six passes inside one real
+    // millisecond all tie, and ties keep list order.
+    vi.useFakeTimers({ toFake: ['Date'] });
     let t = Date.parse('2026-12-28T14:00:00Z');
     for (let pass = 0; pass < 6; pass++) {
       t += 15_000;
+      vi.setSystemTime(t);
       __test__.state.pausedUntil = 0;
       let used = 0;
       await runFifteenMinBoardOnce({

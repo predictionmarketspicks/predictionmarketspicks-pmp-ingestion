@@ -99,9 +99,13 @@ export const COMMODITIES = {
     // left 15 gold/silver alerts in edge_alerts (10-06 → 10-28) with no tool_picks row:
     // published, never graded. Delivery only — no gate.
     alertOnPickOnly: true,
-    // ⛔ DAILY, not weekly. Kalshi retired the weekly metals series after
-    // 2026-09-04T21:00Z (KXGOLDW / KXSILVERW are 200/200 finalized, zero open
-    // events) and replaced it with a DAILY series. The engines sat pointed at the
+    // ⛔ DAILY, not weekly. Kalshi paused the weekly metals series after
+    // 2026-09-04T21:00Z (KXGOLDW / KXSILVERW had zero open events) and added a
+    // DAILY series. The weekly series is listing again from the 2026-10-09 event
+    // (KXGOLDW-26DEC3117 / KXSILVERW-26DEC3117 open on 2026-12-28); this engine
+    // reads the daily ladder only until the weekly WATCH lanes land (site repo
+    // EDGE_TOOLS_DEFENDABLE_BUSINESS_CRYPTO_2026-12-27 E2). In September the
+    // engines sat pointed at the
     // dead ticker for four days: no currentEvent, so runSnapshotOnceInner warns
     // and returns BEFORE recordTick, which is silence rather than an error, and
     // /health said status:ok throughout because these feeds are not
@@ -197,9 +201,13 @@ export const COMMODITIES = {
     // left 15 gold/silver alerts in edge_alerts (10-06 → 10-28) with no tool_picks row:
     // published, never graded. Delivery only — no gate.
     alertOnPickOnly: true,
-    // ⛔ DAILY, not weekly. Kalshi retired the weekly metals series after
-    // 2026-09-04T21:00Z (KXGOLDW / KXSILVERW are 200/200 finalized, zero open
-    // events) and replaced it with a DAILY series. The engines sat pointed at the
+    // ⛔ DAILY, not weekly. Kalshi paused the weekly metals series after
+    // 2026-09-04T21:00Z (KXGOLDW / KXSILVERW had zero open events) and added a
+    // DAILY series. The weekly series is listing again from the 2026-10-09 event
+    // (KXGOLDW-26DEC3117 / KXSILVERW-26DEC3117 open on 2026-12-28); this engine
+    // reads the daily ladder only until the weekly WATCH lanes land (site repo
+    // EDGE_TOOLS_DEFENDABLE_BUSINESS_CRYPTO_2026-12-27 E2). In September the
+    // engines sat pointed at the
     // dead ticker for four days: no currentEvent, so runSnapshotOnceInner warns
     // and returns BEFORE recordTick, which is silence rather than an error, and
     // /health said status:ok throughout because these feeds are not

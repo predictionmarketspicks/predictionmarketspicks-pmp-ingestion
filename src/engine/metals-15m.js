@@ -131,6 +131,10 @@ const MAX_SPOT_AGE_S = 60;
  */
 const SETTLE_CAPTURE_LEAD_S = 25;
 
+// modelVersion (PMP PREDICTIVE_LOOPS_2026-12-27 H1): stamped on every fifteen_min_settles row this engine writes,
+// so a new engine starts its own record against the market the day it deploys. BUMP IT on any change to how the
+// fair value is computed (sigma source, clock, spot source, the fair formula) — a tuning-only change keeps it.
+// The id names the day the current method went live. The first stamp on a window wins (the RPC coalesces).
 export const METALS = {
   gold: {
     commodity: 'gold',
@@ -139,6 +143,7 @@ export const METALS = {
     pythSymbol: 'XAU/USD',
     label: 'Gold',
     activeIntervalMs: GOLD_INTERVAL_MS,
+    modelVersion: 'gold15m-2026-12-15',
   },
   silver: {
     commodity: 'silver',
@@ -147,6 +152,7 @@ export const METALS = {
     pythSymbol: 'XAG/USD',
     label: 'Silver',
     activeIntervalMs: ACTIVE_INTERVAL_MS,
+    modelVersion: 'silver15m-2026-12-15',
   },
   // WTI asks for the proxy's LOGICAL symbol, never a contract id or a vendor
   // symbol: src/feeds/wti-proxy.js owns the source AND the roll (it measures the
@@ -163,6 +169,7 @@ export const METALS = {
     pythSymbol: WTI_PROXY_SYMBOL,
     label: 'WTI',
     activeIntervalMs: ACTIVE_INTERVAL_MS,
+    modelVersion: 'wti15m-proxy-2026-09-28',
   },
 };
 
@@ -750,6 +757,7 @@ export async function runMetalOnce(cfg, { now = Date.now() } = {}) {
           // the RPC snapshots them at t5 exactly as it does mid/fair/sigma.
           yesBidCents: d.book.yes_bid,
           yesAskCents: d.book.yes_ask,
+          modelVersion: cfg.modelVersion,
         });
         state.observations += 1;
         observed = true;

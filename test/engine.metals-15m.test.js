@@ -213,3 +213,13 @@ describe('parseSettled', () => {
     expect(s.settlePx >= 4241.34).toBe(true);
   });
 });
+
+// PMP PREDICTIVE_LOOPS_2026-12-27 H1: every 15-minute engine carries a version tag for fifteen_min_settles.
+describe('metals-15m model versions', () => {
+  it('every engine has its own non-empty modelVersion', async () => {
+    const { METALS } = await import('../src/engine/metals-15m.js');
+    const versions = Object.values(METALS).map((m) => m.modelVersion);
+    expect(versions.every((v) => typeof v === 'string' && v.length > 0)).toBe(true);
+    expect(new Set(versions).size).toBe(versions.length);
+  });
+});

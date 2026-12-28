@@ -635,6 +635,9 @@ export async function recordFifteenMinObservation(o) {
     // deploy and that migration did not have to be atomic.
     p_yes_bid_cents: o.yesBidCents ?? null,
     p_yes_ask_cents: o.yesAskCents ?? null,
+    // The engine's version tag (PREDICTIVE_LOOPS H1). Sent only when set, so a caller without one still matches
+    // the RPC before the p_model_version migration is applied. Apply that migration BEFORE deploying an engine that sets it.
+    ...(o.modelVersion ? { p_model_version: o.modelVersion } : {}),
   });
   if (error) throw new Error(`record_fifteen_min_observation: ${error.message}`);
 }

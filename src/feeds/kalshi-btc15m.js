@@ -456,6 +456,9 @@ async function fetchListedTickers(series, nowMs, timeoutMs = 10_000) {
  *   label        name in #bot-logs alerts
  *   healthPath   where /health shows this recorder (for the alert text)
  */
+/** A full window is 180 rows (one per 5 s). Under this, the recorder is missing the market (site BTC_TOOLS_AUDIT U4). */
+export const THIN_WINDOW_ROWS = 150;
+
 export function createFifteenMinCapture({
   name,
   feedTag,
@@ -470,6 +473,8 @@ export function createFifteenMinCapture({
    *  tape coverage 37–75% on weekdays, 97–100% on weekends. The tape socket never reconnects for a book gap. */
   separateTape = false,
   tapeStaleMs = TAPE_STALE_MS,
+  /** Say so in #bot-logs when a whole window recorded under THIN_WINDOW_ROWS book rows. */
+  thinWindowAlert = false,
   label,
   healthPath,
   fetchListed = fetchListedTickers,
@@ -517,6 +522,35 @@ export function createFifteenMinCapture({
   let lockBuf = []; // R-AVG-LOCK decision rows (≤ 5 per window)
   /** market_ticker → { event, fromOpen, ft } for the live window's first-touch tracking. */
   const touchState = new Map();
+  /** market → book rows recorded, for windows watched since before their open. */
+  const windowRows = new Map();
+  let thinAlerting = false;
+  /** Start counting a window once it is wanted, only if it has not opened yet. */
+  function countWindows(pair) {
+    const now = Date.now();
+    for (const w of pair) if (!windowRows.has(w.market) && now <= w.closeMs - WINDOW_MS) windowRows.set(w.market, { series: w.series, closeMs: w.closeMs, rows: 0 });
+  }
+  /** Close the count of every window that has ended: the last one per series on /health, one alert per thin spell. */
+  function settleWindowRows() {
+    const now = Date.now();
+    for (const [market, c] of windowRows) {
+      if (c.closeMs > now) continue;
+      windowRows.delete(market);
+      stats.lastWindowRows[c.series] = { market, rows: c.rows };
+      if (!thinWindowAlert) continue;
+      if (c.rows < THIN_WINDOW_ROWS && !thinAlerting) {
+        thinAlerting = true;
+        postBotLog(
+          `🟥 **${label} recorder is behind** — ${market} stored ${c.rows} of ${WINDOW_MS / BOOK_EVERY_MS} book rows. ` +
+            `Book ${bookLagMs == null ? 'lag unknown' : `${Math.round(bookLagMs / 1000)}s behind`}. Next message when a window is full again. ` +
+            `Check https://pmp-ingestion.fly.dev/health → ${healthPath}`,
+        ).catch(() => {});
+      } else if (c.rows >= THIN_WINDOW_ROWS && thinAlerting) {
+        thinAlerting = false;
+        postBotLog(`🟩 **${label} recorder caught up** — ${market} stored ${c.rows} of ${WINDOW_MS / BOOK_EVERY_MS} book rows.`).catch(() => {});
+      }
+    }
+  }
   /** market → last 5s book bucket stored (bookBucketToStore). */
   const lastBookBucket = new Map();
   /** Event-loop delay histogram (perf_hooks), reset every minute by the watchdog tick. */
@@ -548,6 +582,8 @@ export function createFifteenMinCapture({
     alerting: false,
     /** series → { market, ms } for the last window that opened: open → first stored row; ms null = none all window. */
     rolloverGapMs: {},
+    /** series → { market, rows } for the last window watched from its open. 180 is full. */
+    lastWindowRows: {},
     resubscribes: 0,
     laggedSamples: 0, // sampled seconds not used because the book was behind
     lastSubscribeError: null,
@@ -967,6 +1003,8 @@ export function createFifteenMinCapture({
 
   function sampleOnce() {
     const observedMs = Math.floor(Date.now() / 1000) * 1000;
+    countWindows(windows.values());
+    settleWindowRows();
     if (listedOnly) {
       const live = anyLiveWindow(windows.values(), observedMs);
       if (live && liveSince == null) liveSince = observedMs;
@@ -1020,6 +1058,8 @@ export function createFifteenMinCapture({
       const row = bookRow(w, book, bucket * BOOK_EVERY_MS, spot);
       if (row) {
         bookBuf.push(row);
+        const counted = windowRows.get(w.market);
+        if (counted) counted.rows += 1;
         if (!firstRowAt.has(w.market)) {
           firstRowAt.set(w.market, bucket * BOOK_EVERY_MS);
           stats.rolloverGapMs[w.series] = { market: w.market, ms: Math.max(0, bucket * BOOK_EVERY_MS - openMs) };
@@ -1155,6 +1195,7 @@ export function createFifteenMinCapture({
       seqGapReconnects: stats.seqGapReconnects,
       ...(separateTape ? { tape: { connected: stats.tapeConnected, opens: stats.tapeOpens, prints: stats.tapePrints, lastOpen: stats.lastTapeOpen, lastError: stats.lastTapeError, silentMs: tapeWs ? Date.now() - tapeLastMsgAt : null } } : {}),
       rolloverGapMs: stats.rolloverGapMs,
+      lastWindowRows: stats.lastWindowRows,
       resubscribes: stats.resubscribes,
       bookLagMs,
       laggedSamples: stats.laggedSamples,
@@ -1228,6 +1269,7 @@ const btc = createFifteenMinCapture({
   lock: true,
   trackLoopLag: true,
   separateTape: process.env.BTC15M_TAPE_SOCKET !== '0',
+  thinWindowAlert: true,
   label: 'KXBTC15M',
   healthPath: 'crypto15m.book1s',
 });

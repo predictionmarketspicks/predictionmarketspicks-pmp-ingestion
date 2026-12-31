@@ -28,7 +28,7 @@
 // as the bridge — a Phase 2 enhancement is to swap for a Databento
 // stocks subscription so prev-close becomes real-time too.
 
-import { setFeedStatus, recordTick, setSidecarTickCounts } from '../observability/health.js';
+import { setFeedStatus, recordTick, setSidecarTickCounts, setSidecarQueue } from '../observability/health.js';
 import { impliedVol, bsDelta, yearFraction } from '../engine/options.js';
 import {
   RISK_FREE_RATE,
@@ -55,6 +55,7 @@ const POLL_INTERVAL_OFF_MS = 5 * 60_000;
 
 const chainCache = new Map(); // underlying → { fetchedAt, expirationDate, contracts }
 const timers = new Map(); // underlying → setTimeout id
+const polled = new Set(); // underlyings with a poller, in start order
 let stopRequested = false;
 
 // Sidecar strike-bounds push state. Bounds are spot × [STRIKE_LO_FRAC, STRIKE_HI_FRAC]
@@ -357,19 +358,32 @@ function schedule(underlying) {
 // B7 (site handoff OIL_EIA_LANE_AND_BITCOIN_AFTER_HOURS_2026-12-09): the sidecar counts quote/trade records per
 // underlying per 15-minute ET bucket; carry them onto the engine's /health so GLD's 7:30 AM and IBIT's off-hours
 // silence can be read for five trading days. Measurement only — nothing prices off it. One timer for all pollers.
-const SIDECAR_TICKS_EVERY_MS = 5 * 60_000;
+// U4 (site handoff BTC_TOOLS_AUDIT_AND_KALSHI_5MIN_2026-12-31): the same read carries the sidecar's record queue, once
+// a minute. A deep queue means the chain is late because this machine is behind, not because the feed is quiet.
+const SIDECAR_TICKS_EVERY_MS = 60_000;
 let sidecarTicksTimer = null;
 async function pollSidecarTicks() {
   try {
     const res = await fetch(`${SIDECAR_BASE}/health`, { signal: AbortSignal.timeout(5_000) });
-    if (res.ok) setSidecarTickCounts((await res.json())?.tick_counts_et ?? null);
-  } catch {
-    // The chain poller already surfaces a dead sidecar; this is observability only.
+    if (!res.ok) throw new Error(`sidecar ${res.status}`);
+    const j = await res.json();
+    setSidecarTickCounts(j?.tick_counts_et ?? null);
+    setSidecarQueue({
+      at: new Date().toISOString(),
+      depth: j?.queue_depth ?? null,
+      peak: j?.queue_depth_peak ?? null,
+      callbackDropped: j?.callback_dropped ?? null,
+      lastError: null,
+    });
+  } catch (err) {
+    // Keep the last good reading and say it is old; the chain poller already surfaces a dead sidecar.
+    setSidecarQueue({ lastError: String(err?.message || err).slice(0, 160), lastErrorAt: new Date().toISOString() });
   }
 }
 
 export function startDatabentoPoller(underlying /* , expirationDateRef */) {
   stopRequested = false;
+  polled.add(underlying);
   if (!sidecarTicksTimer) {
     pollSidecarTicks();
     sidecarTicksTimer = setInterval(pollSidecarTicks, SIDECAR_TICKS_EVERY_MS);
@@ -396,6 +410,11 @@ export function stopAllDatabentoPollers() {
     clearTimeout(t);
     timers.delete(u);
   }
+}
+
+/** Every parent this process polls. */
+export function polledParents() {
+  return [...polled];
 }
 
 export function getChain(underlying) {

@@ -1,17 +1,21 @@
 // Liquidation-odds service wiring (site PERP_LIQUIDATION_ODDS U1): extra option parents, the calibration cache,
 // and GET /internal/liq-odds. The math and every status decision live in liq-odds.js (pure, tested).
 //
-// The extra parents (SPY/QQQ/IWM) are OPTIONAL feeds: registered for /health visibility (databento_spy …) but
+// SPY/QQQ/IWM were dropped as the default 2026-12-31 (site BTC_TOOLS_AUDIT U4): ~90% of the option messages, none
+// ever passed calibration, and every parent's chain went stale from 12-21. LIQ_ODDS_EXTRA_PARENTS brings them back.
+// Extra parents are OPTIONAL feeds: registered for /health visibility (databento_spy …) but
 // never markFeedRequired, so a stale index chain can only turn liquidation odds to `stale` — it cannot turn the
 // four commodity engines' readiness red.
 import { timingSafeEqual } from 'node:crypto';
 import { getChain, OPTIONS_PROVIDER } from '../feeds/options-provider.js';
-import { startDatabentoPoller } from '../feeds/databento.js';
+import { polledParents, startDatabentoPoller } from '../feeds/databento.js';
+import { postBotLog } from '../delivery/discord.js';
 import { getClient } from '../delivery/supabase.js';
-import { computeLiqOdds, LIQ_ODDS_UNDERLYINGS } from './liq-odds.js';
+import { chainStaleReason, CHAIN_MAX_AGE_MS, computeLiqOdds, LIQ_ODDS_UNDERLYINGS } from './liq-odds.js';
+import { isSessionOpen } from './market-calendar.js';
 
 // Parents the commodity engines do NOT already poll. Override with LIQ_ODDS_EXTRA_PARENTS="SPY,QQQ".
-const EXTRA_PARENTS = String(process.env.LIQ_ODDS_EXTRA_PARENTS ?? 'SPY,QQQ,IWM')
+const EXTRA_PARENTS = String(process.env.LIQ_ODDS_EXTRA_PARENTS ?? '')
   .split(',')
   .map((s) => s.trim().toUpperCase())
   .filter(Boolean);
@@ -67,8 +71,73 @@ export function calibrationFor(parent) {
   return calByParent.get(String(parent).toUpperCase()) ?? null;
 }
 
+// --- chain freshness: /health + a #bot-logs alarm. Ages and reasons only, never a quote. ---
+/** Per parent: how old its newest quote is, how old our copy is, and why it cannot price odds (null = it can). */
+export function chainHealth(parents, chainOf, nowMs) {
+  return Object.fromEntries(
+    parents.map((p) => {
+      const c = chainOf(p);
+      return [p, {
+        quoteAgeMs: c?.newestQuoteAt > 0 ? nowMs - c.newestQuoteAt : null,
+        fetchedAgeMs: c?.fetchedAt > 0 ? nowMs - c.fetchedAt : null,
+        staleReason: chainStaleReason(c, nowMs),
+      }];
+    }),
+  );
+}
+
+export const CHAIN_LATE_ALERT_MS = 15 * 60_000;
+const minutes = (ms) => Math.round(ms / 60_000);
+
+/**
+ * One message when a chain has been over 60 s old (or missing) for 15 minutes straight in session, one when all are
+ * current again. The clock restarts each session, so an overnight gap is never an alarm.
+ */
+export function createChainLateAlarm() {
+  const lateSince = new Map();
+  let alarmed = false;
+  return function check(health, nowMs, open) {
+    if (!open) {
+      lateSince.clear();
+      alarmed = false;
+      return null;
+    }
+    for (const [p, h] of Object.entries(health)) {
+      if (h.quoteAgeMs == null || h.quoteAgeMs > CHAIN_MAX_AGE_MS) {
+        if (!lateSince.has(p)) lateSince.set(p, nowMs);
+      } else lateSince.delete(p);
+    }
+    const late = [...lateSince].filter(([, t]) => nowMs - t >= CHAIN_LATE_ALERT_MS);
+    if (late.length && !alarmed) {
+      alarmed = true;
+      const what = late.map(([p, t]) => {
+        const age = health[p]?.quoteAgeMs;
+        return `${p} (late ${minutes(nowMs - t)} min, newest quote ${age == null ? 'none' : `${Math.round(age / 1000)}s old`})`;
+      });
+      return `🟥 **Options chain late** — ${what.join(' · ')}. Liquidation odds show no number while a chain is over ${CHAIN_MAX_AGE_MS / 1000}s old. Check https://pmp-ingestion.fly.dev/health → databento_queue, liqOdds.chains`;
+    }
+    if (!lateSince.size && alarmed) {
+      alarmed = false;
+      return '🟩 **Options chain recovered** — every chain is current again.';
+    }
+    return null;
+  };
+}
+
+let chainTimer = null;
+export function startChainLateAlarm() {
+  if (chainTimer || OPTIONS_PROVIDER !== 'databento') return;
+  const check = createChainLateAlarm();
+  chainTimer = setInterval(() => {
+    const now = new Date();
+    const msg = check(chainHealth(polledParents(), getChain, now.getTime()), now.getTime(), isSessionOpen(now));
+    if (msg) postBotLog(msg).catch(() => {});
+  }, 60_000);
+}
+
 export function liqOddsStatus() {
   return {
+    chains: chainHealth(polledParents(), getChain, Date.now()),
     extraParents: EXTRA_PARENTS,
     calibratedParents: [...calByParent.keys()],
     calibrationLoadedAt: calLoadedAt ? new Date(calLoadedAt).toISOString() : null,

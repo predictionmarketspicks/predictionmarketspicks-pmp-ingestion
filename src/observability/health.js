@@ -220,6 +220,12 @@ export function setSidecarTickCounts(v) {
   sidecarTickCounts = v;
 }
 
+// The sidecar's record queue (depth, peak since boot, drops). A failed read merges its error over the last good one.
+let sidecarQueue = null;
+export function setSidecarQueue(v) {
+  sidecarQueue = v == null ? null : { ...(sidecarQueue || {}), ...v };
+}
+
 export function snapshot() {
   const now = Date.now();
   const feedSnap = {};
@@ -245,5 +251,6 @@ export function snapshot() {
     feeds: feedSnap,
     // Measurement only (B7) — outside `feeds`, so the feed list and liveness are unchanged.
     databento_tick_counts_et: sidecarTickCounts,
+    databento_queue: sidecarQueue,
   };
 }

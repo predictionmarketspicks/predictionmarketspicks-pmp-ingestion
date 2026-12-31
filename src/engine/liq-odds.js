@@ -167,6 +167,14 @@ function pick(obj) {
   return out;
 }
 
+/** Why this chain cannot price odds right now, or null when it can. The one test the odds and /health share. */
+export function chainStaleReason(chain, nowMs) {
+  if (!chain || !Array.isArray(chain.contracts) || !(chain.spot > 0)) return 'no_chain';
+  if (!(chain.newestQuoteAt > 0) || nowMs - chain.newestQuoteAt > CHAIN_MAX_AGE_MS) return 'chain_age';
+  if (!atmSane(chain.contracts, chain.spot)) return 'atm_quote';
+  return null;
+}
+
 /**
  * The whole decision, pure. `chain` is getChain(parent) (contracts carry iv/bid/ask — read here, never returned),
  * `calibration` the active liq_odds_calibration row for the parent or null.
@@ -178,13 +186,8 @@ export function computeLiqOdds({ asset, barrierPct, horizonS, now = new Date(), 
   if (!isSessionOpen(now)) {
     return pick({ status: 'closed', as_of, next_open_at: nextOpenAt(now)?.toISOString() ?? null });
   }
-  if (!chain || !Array.isArray(chain.contracts) || !(chain.spot > 0)) {
-    return pick({ status: 'stale', as_of, reason: 'no_chain' });
-  }
-  if (!(chain.newestQuoteAt > 0) || now.getTime() - chain.newestQuoteAt > CHAIN_MAX_AGE_MS) {
-    return pick({ status: 'stale', as_of, reason: 'chain_age' });
-  }
-  if (!atmSane(chain.contracts, chain.spot)) return pick({ status: 'stale', as_of, reason: 'atm_quote' });
+  const stale = chainStaleReason(chain, now.getTime());
+  if (stale) return pick({ status: 'stale', as_of, reason: stale });
   if (!Number.isFinite(barrierPct) || !(horizonS > 0)) return pick({ status: 'stale', as_of, reason: 'bad_input' });
 
   const T = horizonS / SECONDS_PER_YEAR;

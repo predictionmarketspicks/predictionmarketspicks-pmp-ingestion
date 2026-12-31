@@ -41,7 +41,7 @@ import { listAllCommodities, listEnabledCommodities, afterHoursWakeMs } from './
 import { startFlowAlerts } from './engine/flow-alerts.js';
 import { refreshCalibrationMaps, calibrationStatus } from './engine/calibration.js';
 import { refreshEngineRules, engineRulesStatus } from './engine/engine-rules.js';
-import { startLiqOddsFeeds, startLiqOddsCalibrationRefresh, handleLiqOdds, liqOddsStatus } from './engine/liq-odds-service.js';
+import { startLiqOddsFeeds, startLiqOddsCalibrationRefresh, startChainLateAlarm, handleLiqOdds, liqOddsStatus } from './engine/liq-odds-service.js';
 import { startLiqOddsSampler } from './engine/liq-odds-sampler.js';
 import { applyOilMintGuard } from './engine/mint-guard.js';
 import { EXPIRATION_BURST_WINDOW_MS, BTC_STRIKE_COUNT_WARN } from './engine/thresholds.js';
@@ -963,10 +963,11 @@ async function bootstrapAll() {
   // calibrated_prob rather than a null that looks like "calibration is off".
   await bootstrapCalibration();
 
-  // Liquidation odds (site PERP_LIQUIDATION_ODDS U1): optional SPY/QQQ/IWM pollers + the calibration cache.
+  // Liquidation odds (site PERP_LIQUIDATION_ODDS U1): optional extra pollers (none by default) + the calibration cache.
   // Optional feeds — never required, so they cannot page the commodity engines.
   startLiqOddsFeeds();
   startLiqOddsCalibrationRefresh();
+  startChainLateAlarm();
   // U5/U6: the 15-min track-record sampler + the paper lane (writes nothing off-session).
   startLiqOddsSampler();
 

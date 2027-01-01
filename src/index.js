@@ -12,6 +12,10 @@ import {
   recordGuardRejection,
   missingInputAlarmDue,
   noEventAlarmDue,
+  watchSnapshots,
+  recordSnapshotWrite,
+  recordSnapshotSkip,
+  startEngineDarkAlarm,
 } from './observability/health.js';
 import { startDbHeartbeat } from './observability/db-heartbeat.js';
 import { startKalshi, stopKalshi } from './feeds/kalshi.js';
@@ -294,6 +298,8 @@ for (const config of enabledCommodities) {
     markFeedRequired(`pyth_${config.pythSymbol.replace(/[/]/g, '_').toLowerCase()}`);
   }
   registerFeed(`${config.commodity}_engine`);
+  // No snapshot for 15 min in session → liveness.stale + one #bot-logs message (health.js darkEngines).
+  if (['gold', 'silver', 'oil'].includes(config.commodity)) watchSnapshots(config.commodity);
   // ⛔ TWO FEEDS, ON PURPOSE — this is the 2026-09-04..08 gold/silver outage.
   //
   //   <commodity>_engine       age = last SUCCESSFUL WRITE. A data signal.
@@ -480,6 +486,7 @@ async function runSnapshotOnceInner(state) {
     // "alive with no market" was indistinguishable from "process dead". The
     // reason is the whole diagnosis — surface it.
     console.warn(`[${config.commodity}] no event — skipping snapshot`);
+    recordSnapshotSkip(config.commodity, 'no_open_event');
     setFeedStatus(`${config.commodity}_engine`, {
       connected: false,
       lastError: `no open ${config.seriesTicker} event — nothing to price (series retired or rolled?)`,
@@ -511,6 +518,7 @@ async function runSnapshotOnceInner(state) {
       // the feed for the same reason as the no-event branch above.
       const ticker = state.currentEvent.eventTicker || config.seriesTicker;
       const missing = getLastInputSkip(config.commodity);
+      recordSnapshotSkip(config.commodity, missing?.reason ?? 'snapshot_refused');
       setFeedStatus(`${config.commodity}_engine`, {
         connected: false,
         lastError: missing
@@ -603,6 +611,7 @@ async function runSnapshotOnceInner(state) {
       );
     } else {
       ({ count, tag } = await upsertCommodityEdgeRows(snap.rows));
+      recordSnapshotWrite(config.commodity);
     }
 
     // Off-record NO-side shadow (bitcoin only, config.noSideShadow). Isolated: a
@@ -817,6 +826,7 @@ async function runSnapshotOnceInner(state) {
     }
   } catch (err) {
     state.lastSnapshotErrAt = new Date().toISOString();
+    recordSnapshotSkip(config.commodity, 'snapshot_failed');
     console.error(`[${config.commodity}] snapshot failed`, err?.message || err);
     Sentry.captureException(err);
   }
@@ -969,6 +979,7 @@ async function bootstrapAll() {
   startLiqOddsFeeds();
   startLiqOddsCalibrationRefresh();
   startChainLateAlarm();
+  startEngineDarkAlarm();
   // U5/U6: the 15-min track-record sampler + the paper lane (writes nothing off-session).
   startLiqOddsSampler();
 

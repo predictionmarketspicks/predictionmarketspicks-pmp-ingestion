@@ -26,6 +26,7 @@
 
 import { getClient } from '../delivery/supabase.js';
 import { postBotLog } from '../delivery/discord.js';
+import { etParts, isSessionOpen } from '../engine/market-calendar.js';
 
 const startedAt = Date.now();
 
@@ -102,7 +103,94 @@ export function evaluateLiveness(nowMs = Date.now()) {
       stale.push({ name, reason: 'stale', ageMs, thresholdMs: effectiveThreshold });
     }
   }
+  for (const d of darkEngines(nowMs)) {
+    stale.push({ name: `${d.commodity}_engine`, reason: d.reason, ageMs: d.darkMs, thresholdMs: ENGINE_DARK_MS });
+  }
   return { healthy: stale.length === 0, inMarketHours, thresholdMs, uptimeMs, grace: false, stale };
+}
+
+// ── An engine that writes no snapshot (site EDGE_STALE_KALSHI_PRICE Q3, 2026-12-31) ──
+// Gold wrote nothing for 75 minutes on 12-31 while its loop ticked and /health said healthy:
+// <commodity>_engine_loop proves the loop is alive, not that it produces. These three are watched
+// on the time of their last WRITE, in the options session only (holidays, weekends and early
+// closes come from market-calendar.js).
+export const ENGINE_DARK_MS = 15 * 60 * 1000;
+// The dormant loop looks for the open every 10 min and then waits one 5-min interval, so the
+// day's first snapshot can land a few seconds after 9:45. The clock starts 5 min into the session.
+const OPEN_MINUTE_ET = 9 * 60 + 30;
+const FIRST_SNAPSHOT_SLACK_MS = 5 * 60 * 1000;
+// KXWTI settles at 2:30 PM ET, so oil with nothing after that is expected.
+const OIL_LAST_MINUTE_ET = 14 * 60 + 30;
+
+const snapshotWatch = new Map(); // commodity → { lastWriteMs, reason }
+
+/** Watch this engine for silence. index.js calls it for the enabled gold, silver and oil engines. */
+export function watchSnapshots(commodity) {
+  if (!snapshotWatch.has(commodity)) snapshotWatch.set(commodity, { lastWriteMs: null, reason: null });
+}
+/** The engine's rows reached the database. No-op for an engine that is not watched. */
+export function recordSnapshotWrite(commodity, atMs = Date.now()) {
+  if (snapshotWatch.has(commodity)) snapshotWatch.set(commodity, { lastWriteMs: atMs, reason: null });
+}
+/** Why the latest pass wrote nothing. */
+export function recordSnapshotSkip(commodity, reason) {
+  const w = snapshotWatch.get(commodity);
+  if (w) w.reason = reason;
+}
+
+function snapshotExpected(commodity, nowMs) {
+  const now = new Date(nowMs);
+  return isSessionOpen(now) && !(commodity === 'oil' && etParts(now).minuteOfDay >= OIL_LAST_MINUTE_ET);
+}
+
+/** Watched engines with no snapshot for over ENGINE_DARK_MS of this session: [{ commodity, reason, darkMs }]. */
+export function darkEngines(nowMs = Date.now()) {
+  const out = [];
+  for (const [commodity, w] of snapshotWatch) {
+    if (!snapshotExpected(commodity, nowMs)) continue;
+    const { minuteOfDay, second } = etParts(new Date(nowMs));
+    const openMs = nowMs - ((minuteOfDay - OPEN_MINUTE_ET) * 60 + second) * 1000;
+    const darkMs = nowMs - Math.max(w.lastWriteMs ?? 0, openMs + FIRST_SNAPSHOT_SLACK_MS, startedAt);
+    if (darkMs > ENGINE_DARK_MS) out.push({ commodity, reason: w.reason ?? 'no_snapshot', darkMs });
+  }
+  return out;
+}
+
+/**
+ * One #bot-logs message when an engine goes dark and one when it writes again. Returns a stateful
+ * check(nowMs) → messages. Leaving the session (or oil's 2:30) clears the alarm without a word.
+ */
+export function createEngineDarkAlarm() {
+  const alarmed = new Set();
+  return function check(nowMs) {
+    const messages = [];
+    const dark = new Map(darkEngines(nowMs).map((d) => [d.commodity, d]));
+    for (const commodity of snapshotWatch.keys()) {
+      const d = dark.get(commodity);
+      if (d && !alarmed.has(commodity)) {
+        alarmed.add(commodity);
+        messages.push(
+          `🟥 **${commodity} engine dark**: no snapshot written for ${Math.floor(d.darkMs / 60000)} min in session (${d.reason}). Check https://pmp-ingestion.fly.dev/health → liveness.stale`,
+        );
+      } else if (!d && alarmed.has(commodity)) {
+        alarmed.delete(commodity);
+        if (snapshotExpected(commodity, nowMs)) messages.push(`🟩 **${commodity} engine recovered**: snapshots are being written again.`);
+      }
+    }
+    return messages;
+  };
+}
+
+let darkTimer = null;
+export function startEngineDarkAlarm() {
+  if (darkTimer) return;
+  const check = createEngineDarkAlarm();
+  darkTimer = setInterval(() => {
+    for (const msg of check(Date.now())) {
+      console.warn(`[engine-dark] ${msg}`);
+      postBotLog(msg).catch(() => {});
+    }
+  }, 60_000);
 }
 
 // Guard-rejection telemetry. Called from commodity-base.js when validateSnapshot

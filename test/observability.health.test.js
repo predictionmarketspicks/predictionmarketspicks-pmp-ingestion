@@ -236,3 +236,74 @@ describe('noEventAlarmDue', () => {
     expect(health.noEventAlarmDue(state, { nowMs: open + grace(), marketOpen: true })).toBe(true);
   });
 });
+
+// EDGE_STALE_KALSHI_PRICE_AND_WEEKLY_CHECK_2026-12-31 Q3: gold wrote nothing for 75 minutes on 12-31
+// while /health said healthy. A watched engine that writes no snapshot is stale, and says why.
+describe('an engine that writes no snapshot', () => {
+  const et = (iso) => Date.parse(`${iso}-05:00`);
+  const MIN = 60_000;
+  const darkNames = (ms) => health.evaluateLiveness(ms).stale;
+
+  it('gold, 16 min without a snapshot at 1:16 PM ET → stale with no_options_chain, and not healthy', () => {
+    health.watchSnapshots('gold');
+    health.recordSnapshotWrite('gold', et('2026-12-31T13:00:00'));
+    health.recordSnapshotSkip('gold', 'no_options_chain');
+    const r = health.evaluateLiveness(et('2026-12-31T13:16:00'));
+    expect(r.healthy).toBe(false);
+    expect(r.stale).toEqual([{ name: 'gold_engine', reason: 'no_options_chain', ageMs: 16 * MIN, thresholdMs: health.ENGINE_DARK_MS }]);
+    // control: 15 min exactly is not dark yet
+    expect(darkNames(et('2026-12-31T13:15:00'))).toEqual([]);
+  });
+
+  it('oil: dark before 2:30 PM ET counts, 3 PM does not', () => {
+    health.watchSnapshots('oil');
+    health.recordSnapshotWrite('oil', et('2026-12-31T14:00:00'));
+    expect(darkNames(et('2026-12-31T14:29:00'))).toHaveLength(1);
+    expect(darkNames(et('2026-12-31T14:30:00'))).toEqual([]);
+    expect(darkNames(et('2026-12-31T15:00:00'))).toEqual([]);
+  });
+
+  it('a holiday, a weekend, overnight and the hours after an early close never count', () => {
+    for (const c of ['gold', 'silver', 'oil']) health.watchSnapshots(c);
+    for (const t of ['2027-01-01T12:00:00', '2027-01-02T12:00:00', '2027-01-03T12:00:00', '2027-01-04T03:00:00', '2027-01-04T16:00:00', '2026-12-24T13:30:00']) {
+      expect(darkNames(et(t)), t).toEqual([]);
+    }
+  });
+
+  it('the long weekend is not silence: Monday counts from the open, with room for the first snapshot', () => {
+    health.watchSnapshots('silver');
+    health.recordSnapshotWrite('silver', et('2026-12-31T15:58:00'));
+    expect(darkNames(et('2027-01-04T09:30:00'))).toEqual([]);
+    expect(darkNames(et('2027-01-04T09:50:00'))).toEqual([]);
+    expect(darkNames(et('2027-01-04T09:51:00'))).toMatchObject([{ name: 'silver_engine', reason: 'no_snapshot' }]);
+  });
+
+  it('an engine nobody watches is never listed (bitcoin, copper)', () => {
+    health.recordSnapshotWrite('bitcoin', et('2026-12-31T10:00:00'));
+    health.recordSnapshotSkip('bitcoin', 'no_spot_price');
+    expect(darkNames(et('2026-12-31T13:00:00'))).toEqual([]);
+  });
+
+  it('#bot-logs: one message when dark, silence while it lasts, one on recovery', () => {
+    health.watchSnapshots('gold');
+    health.recordSnapshotWrite('gold', et('2026-12-31T13:00:00'));
+    health.recordSnapshotSkip('gold', 'no_options_chain');
+    const check = health.createEngineDarkAlarm();
+    const said = [];
+    for (let m = 0; m <= 75; m++) said.push(...check(et('2026-12-31T13:00:00') + m * MIN));
+    expect(said).toHaveLength(1);
+    expect(said[0]).toMatch(/gold engine dark.*16 min.*no_options_chain/);
+    health.recordSnapshotWrite('gold', et('2026-12-31T14:15:30'));
+    expect(check(et('2026-12-31T14:16:00'))).toEqual([expect.stringMatching(/gold engine recovered/)]);
+    expect(check(et('2026-12-31T14:17:00'))).toEqual([]);
+  });
+
+  it('#bot-logs: oil dark at 2:30 PM goes quiet, with no false recovery', () => {
+    health.watchSnapshots('oil');
+    health.recordSnapshotWrite('oil', et('2026-12-31T14:00:00'));
+    const check = health.createEngineDarkAlarm();
+    expect(check(et('2026-12-31T14:20:00'))).toHaveLength(1);
+    expect(check(et('2026-12-31T14:30:00'))).toEqual([]);
+    expect(check(et('2026-12-31T15:30:00'))).toEqual([]);
+  });
+});

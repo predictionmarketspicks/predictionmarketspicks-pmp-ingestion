@@ -9,6 +9,12 @@
 // MCP tool-quality check four days running
 // (handoffs/FIFTEEN_MIN_BOARD_ENGINE_FEED_2026-10-07.md).
 //
+// Two kinds of read (EDGE_STALE_KALSHI_PRICE_AND_WEEKLY_CHECK_2026-12-31 Q4):
+//   prices    ONE `/markets?tickers=A,B,…` call per pass covers every window already known.
+//   listings  one `/markets?series_ticker=` call per series, only to learn its next window.
+// Until 2026-12-31 the per-series call did both, ~20 calls every 15 s, and Kalshi answered 429:
+// at 2:18 PM ET that day five series, gold and silver among them, carried an HTTP 429.
+//
 // This engine only FETCHES AND STORES a whitelisted slice of Kalshi's raw market
 // fields. Every piece of market logic (which window is open, mid, spread cap, the
 // closed-window guard) stays in the site, so nothing is duplicated across repos.
@@ -24,6 +30,7 @@
 // stale and the site falls back to reading Kalshi live, i.e. the old behaviour.
 
 import { fetchWindows } from './metals-15m.js';
+import { fetchMarketsByTicker } from '../feeds/kalshi-event.js';
 import { upsertWidgetPayloads } from '../delivery/supabase.js';
 import { registerFeed, markFeedRequired, setFeedStatus, recordTick } from '../observability/health.js';
 
@@ -60,22 +67,28 @@ export const SLIM_FIELDS = Object.freeze([
   'yes_bid_dollars', 'yes_ask_dollars', 'volume_fp', 'volume',
 ]);
 
-/** A series with a live or next window refreshes this often… */
-export const LISTED_INTERVAL_MS = 15_000;
-/** …and one with nothing listed (FX/metals weekends, pre-launch) this often. */
-export const EMPTY_INTERVAL_MS = 120_000;
-/** The loop tick. Each tick fetches only the series that are due. */
+/** A series whose next window is known needs no listing. One without it asks again this often… */
+export const RELIST_INTERVAL_MS = 60_000;
+/**
+ * …and one with nothing listed (FX/metals weekends, pre-launch) this often. The site trusts an
+ * empty entry for 150 s; 75 s leaves room to queue behind a turnover's listings.
+ */
+export const EMPTY_INTERVAL_MS = 75_000;
+/**
+ * Listings per pass, at most. Every series loses its next window at once, at :00/:15/:30/:45, and
+ * has 15 minutes to learn the new one, so the ~24 reads are spread over three passes.
+ */
+export const MAX_LISTINGS_PER_PASS = 8;
+/** The loop tick: one price call, plus the listings that are due. */
 const TICK_MS = 15_000;
-/** A full pass this long after every :00/:15/:30/:45, so the new window lands at once. */
+/** A pass this long after every :00/:15/:30/:45, so the new window's strike and price land at once. */
 const TURNOVER_DELAY_MS = 2_000;
 const QUARTER_MS = 15 * 60_000;
 /** A series is due a little early so pass-duration jitter never skips a whole tick. */
 const DUE_SLACK_MS = 1_000;
 
-// Kalshi politeness: ≤ 4 reads in flight, starts ≥ 250 ms apart. Measured 2026-10-07:
-// at 100 ms Kalshi answered 429 from about the 20th read of a 26-series pass, every
-// time. 250 ms (≤ 4/s) keeps a full turnover pass to ~6.5 s, inside one 15 s tick;
-// steady state is ~20 listed series per 15 s ≈ 1.3 req/s.
+// Kalshi politeness for the listings: ≤ 4 reads in flight, starts ≥ 250 ms apart. Measured
+// 2026-10-07: at 100 ms Kalshi answered 429 from about the 20th read of a 26-series pass.
 const MAX_IN_FLIGHT = 4;
 const START_GAP_MS = 250;
 const READ_TIMEOUT_MS = 8_000;
@@ -93,8 +106,8 @@ const state = {
   lastWriteAt: null,
   lastError: null,
   pausedUntil: 0,
-  lastTurnoverBoundary: null,
-  /** ticker → { fetched_at, markets, error?, lastAttemptAt } */
+  lastListingError: null,
+  /** ticker → { fetched_at, markets, error?, lastAttemptAt } — lastAttemptAt is the last LISTING. */
   series: {},
   timer: null,
 };
@@ -113,18 +126,26 @@ export function slimMarket(m) {
   return out;
 }
 
-/** How long until this series is due again: listed → 15 s, nothing listed → 120 s. */
-export function cadenceFor(entry) {
-  return entry && Array.isArray(entry.markets) && entry.markets.length > 0 ? LISTED_INTERVAL_MS : EMPTY_INTERVAL_MS;
+const isUnexpired = (m, now) => !(Date.parse(m?.close_time) <= now);
+const hasNextWindow = (entry, now) => (entry?.markets ?? []).some((m) => Date.parse(m.open_time) > now);
+
+/** The tickers one price call has to cover: every stored window that has not closed. */
+export function openTickers(seriesState, now) {
+  return Object.values(seriesState).flatMap((e) => (e.markets ?? []).filter((m) => isUnexpired(m, now)).map((m) => m.ticker));
 }
 
-export function isDue(entry, now, forceAll = false) {
-  if (forceAll || !entry || entry.lastAttemptAt == null) return true;
-  return now - entry.lastAttemptAt >= cadenceFor(entry) - DUE_SLACK_MS;
+/** Does this series need a listing: never read, or its next window unknown and the wait is over. */
+export function isListingDue(entry, now) {
+  if (!entry || entry.lastAttemptAt == null) return true;
+  // `missing`: Kalshi no longer returns a window we hold, so what we know of the series is wrong.
+  if (hasNextWindow(entry, now) && !entry.missing) return false;
+  const wait = entry.markets?.length > 0 ? RELIST_INTERVAL_MS : EMPTY_INTERVAL_MS;
+  // The wait counts from the last listing. A window that just rolled is long past it.
+  return now - entry.lastAttemptAt >= wait - DUE_SLACK_MS;
 }
 
 /**
- * The order a pass reads its due series in: longest since its last attempt first, never-attempted
+ * The order a pass lists its due series in: longest since its last attempt first, never-attempted
  * first of all; ties keep list order. Until 2026-12-28 a pass read in list order, and a 429 ends
  * the pass, so when Kalshi cut passes short the same head of the list was read every 15 s and the
  * tail never was: after the 10:10Z restart that day 12 of 30 series (Brent, five FX pairs, the
@@ -140,7 +161,7 @@ export function orderDue(due, seriesState) {
 }
 
 /**
- * Fold one read into the series entry. A success replaces the markets (an empty list
+ * Fold one LISTING into the series entry. A success replaces the markets (an empty list
  * is a real answer — nothing listed). A 404 is Kalshi's answer for a series with
  * nothing listed (the site's isNoListing), so it is stored as `[]` too. Any other
  * failure KEEPS the last good markets and their old fetched_at and sets `error` —
@@ -156,6 +177,28 @@ export function applyRead(prev, result, now) {
     error: String(result.error ?? 'read failed').slice(0, 200),
     lastAttemptAt: now,
   };
+}
+
+/**
+ * Fold the pass's one price call into every series it covers, in place. `result.markets` may miss
+ * a ticker (closed since, or delisted): a series takes the read only when every one of its open
+ * windows came back, otherwise it keeps its old prices, its old fetched_at and an `error`. A
+ * failed call does that to all of them. A missing ticker also makes the series due a listing.
+ */
+export function applyPrices(seriesState, result, now) {
+  const at = new Date(now).toISOString();
+  const byTicker = new Map((result.markets ?? []).map((m) => [m.ticker, m]));
+  for (const [series, e] of Object.entries(seriesState)) {
+    const open = (e.markets ?? []).filter((m) => isUnexpired(m, now));
+    if (open.length === 0) continue;
+    const missing = open.find((m) => !byTicker.has(m.ticker));
+    if (!result.ok || missing) {
+      seriesState[series] = { ...e, ...(result.ok ? { missing: true } : {}), error: String(result.ok ? `${missing.ticker} missing from the price read` : result.error).slice(0, 200) };
+      continue;
+    }
+    const { error, missing: _was, ...rest } = e;
+    seriesState[series] = { ...rest, fetched_at: at, markets: open.map((m) => slimMarket(byTicker.get(m.ticker))) };
+  }
 }
 
 /** The anon-readable row. `stale` is true when any series' last read failed. */
@@ -191,29 +234,31 @@ function parseRetryAfterMs(v) {
 
 // ── one pass ─────────────────────────────────────────────────────────────────
 
-async function readSeries(ticker, now, fetcher) {
+async function attempt(read) {
   try {
-    const markets = await fetcher(ticker, { now, timeoutMs: READ_TIMEOUT_MS });
-    return { ok: true, markets };
+    return { ok: true, markets: await read() };
   } catch (err) {
-    const aborted = err?.name === 'AbortError';
+    const aborted = err?.name === 'AbortError' || err?.name === 'TimeoutError';
+    const retryAfterMs = err?.status === 429 ? parseRetryAfterMs(err.retryAfter) ?? DEFAULT_429_PAUSE_MS : null;
+    if (retryAfterMs != null) state.pausedUntil = Date.now() + Math.min(MAX_429_PAUSE_MS, retryAfterMs);
     return {
       ok: false,
       status: err?.status ?? null,
-      retryAfterMs: err?.status === 429 ? parseRetryAfterMs(err.retryAfter) ?? DEFAULT_429_PAUSE_MS : null,
-      error: aborted ? `timeout after ${READ_TIMEOUT_MS}ms` : err?.message || String(err),
+      // Never the URL: the price call's carries every ticker, and this text lands in the public row.
+      error: aborted ? `timeout after ${READ_TIMEOUT_MS}ms` : err?.status ? `kalshi HTTP ${err.status}` : err?.message || String(err),
     };
   }
 }
 
 /**
- * Fetch every due series, longest-waiting first (orderDue; ≤ 4 in flight, starts ≥ 250 ms
- * apart), then write the row ONCE. A 429 pauses the rest of the pass for its Retry-After;
- * series not read keep their last entry and go to the front of the next pass. Injectable `fetcher`/`writer`/`sleep` for tests.
+ * One pass: price every known window in one call, list the series that need their next window
+ * (longest-waiting first, ≤ MAX_LISTINGS_PER_PASS), then write the row ONCE. A 429 pauses every
+ * read for its Retry-After; what was not read keeps its last entry. Injectable
+ * `priceFetcher`/`fetcher`/`writer`/`sleep` for tests.
  */
 export async function runFifteenMinBoardOnce({
   now = Date.now(),
-  forceAll = false,
+  priceFetcher = fetchMarketsByTicker,
   fetcher = fetchWindows,
   writer = upsertWidgetPayloads,
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
@@ -222,10 +267,24 @@ export async function runFifteenMinBoardOnce({
   state.passes += 1;
   state.lastRunAt = new Date(now).toISOString();
 
-  const due = orderDue(FIFTEEN_MIN_BOARD_SERIES.filter((t) => isDue(state.series[t], now, forceAll)), state.series);
   let attempted = 0;
   let succeeded = 0;
+  const count = (ok) => {
+    attempted += 1;
+    state.reads += 1;
+    if (ok) succeeded += 1;
+    else state.readErrors += 1;
+  };
 
+  const tickers = openTickers(state.series, now);
+  if (tickers.length > 0 && Date.now() >= state.pausedUntil) {
+    const result = await attempt(() => priceFetcher(tickers, { nowMs: now, timeoutMs: READ_TIMEOUT_MS }));
+    count(result.ok);
+    applyPrices(state.series, result, now);
+  }
+
+  const due = orderDue(FIFTEEN_MIN_BOARD_SERIES.filter((t) => isListingDue(state.series[t], now)), state.series)
+    .slice(0, MAX_LISTINGS_PER_PASS);
   if (Date.now() >= state.pausedUntil) {
     let cursor = 0;
     let lastStart = 0;
@@ -236,15 +295,19 @@ export async function runFifteenMinBoardOnce({
         const gap = lastStart + START_GAP_MS - Date.now();
         lastStart = Math.max(Date.now(), lastStart + START_GAP_MS);
         if (gap > 0) await sleep(gap);
-        attempted += 1;
-        state.reads += 1;
-        const result = await readSeries(ticker, now, fetcher);
-        if (result.ok || result.status === 404) succeeded += 1;
-        else state.readErrors += 1;
-        if (result.status === 429) {
-          state.pausedUntil = Date.now() + Math.min(MAX_429_PAUSE_MS, result.retryAfterMs);
+        const result = await attempt(() => fetcher(ticker, { now, timeoutMs: READ_TIMEOUT_MS }));
+        count(result.ok || result.status === 404);
+        const prev = state.series[ticker];
+        if (!result.ok && result.status !== 404) {
+          state.lastListingError = `${ticker}: ${result.error}`;
+          // A missed listing says nothing about a price: with a window still open the series keeps
+          // what the price call gave it, and only asks again. With none open, it is an error.
+          if ((prev?.markets ?? []).some((m) => isUnexpired(m, now))) {
+            state.series[ticker] = { ...prev, lastAttemptAt: now };
+            continue;
+          }
         }
-        state.series[ticker] = applyRead(state.series[ticker], result, Date.now());
+        state.series[ticker] = applyRead(prev, result, Date.now());
       }
     };
     await Promise.all(Array.from({ length: Math.min(MAX_IN_FLIGHT, due.length) }, worker));
@@ -277,12 +340,8 @@ export async function runFifteenMinBoardOnce({
 function schedule(delayMs) {
   if (stopRequested) return;
   state.timer = setTimeout(async () => {
-    const now = Date.now();
-    const boundary = Math.floor(now / QUARTER_MS) * QUARTER_MS;
-    const forceAll = now >= boundary + TURNOVER_DELAY_MS && state.lastTurnoverBoundary !== boundary;
-    if (forceAll) state.lastTurnoverBoundary = boundary;
     try {
-      await runFifteenMinBoardOnce({ now, forceAll });
+      await runFifteenMinBoardOnce();
     } catch (err) {
       state.lastError = (err?.message || String(err)).slice(0, 240);
       console.warn(`[fifteen-min-board] pass failed: ${state.lastError}`);
@@ -295,8 +354,6 @@ export function bootstrapFifteenMinBoard() {
   if (!ENABLED) return;
   // 50 s — after metals-15m (40 s), so the two never fire their first Kalshi reads together.
   setTimeout(() => {
-    // The first pass reads every series, so it counts as this quarter's turnover pass.
-    state.lastTurnoverBoundary = Math.floor(Date.now() / QUARTER_MS) * QUARTER_MS;
     schedule(0);
   }, 50_000);
 }
@@ -319,10 +376,11 @@ export function getFifteenMinBoardState() {
     lastRunAt: state.lastRunAt,
     lastWriteAt: state.lastWriteAt,
     lastError: state.lastError,
+    lastListingError: state.lastListingError,
     pausedUntil: state.pausedUntil ? new Date(state.pausedUntil).toISOString() : null,
     seriesListed: Object.values(state.series).filter((e) => e.markets?.length > 0).length,
     seriesErrored: Object.values(state.series).filter((e) => e.error).length,
   };
 }
 
-export const __test__ = { state, reset: () => { state.series = {}; state.pausedUntil = 0; state.lastTurnoverBoundary = null; } };
+export const __test__ = { state, reset: () => { state.series = {}; state.pausedUntil = 0; } };

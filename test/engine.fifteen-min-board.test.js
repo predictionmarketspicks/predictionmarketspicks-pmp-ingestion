@@ -6,13 +6,15 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   FIFTEEN_MIN_BOARD_SERIES,
   SLIM_FIELDS,
-  LISTED_INTERVAL_MS,
+  RELIST_INTERVAL_MS,
   EMPTY_INTERVAL_MS,
+  MAX_LISTINGS_PER_PASS,
   SLUG,
   slimMarket,
-  cadenceFor,
-  isDue,
+  isListingDue,
+  openTickers,
   applyRead,
+  applyPrices,
   buildEnvelope,
   msUntilTurnover,
   orderDue,
@@ -116,22 +118,22 @@ describe('envelope', () => {
 });
 
 describe('cadence', () => {
-  it('listed → 15 s, nothing listed → 120 s', () => {
-    expect(cadenceFor({ markets: [live] })).toBe(15_000);
-    expect(cadenceFor({ markets: [] })).toBe(120_000);
-    expect(LISTED_INTERVAL_MS).toBe(15_000);
-    expect(EMPTY_INTERVAL_MS).toBe(120_000);
-  });
+  const next = { ...live, ticker: 'NEXT', open_time: '2026-10-07T16:15:00Z', close_time: '2026-10-07T16:30:00Z' };
 
-  it('isDue follows the cadence; forceAll (turnover) makes everything due', () => {
-    const listed = { markets: [live], lastAttemptAt: now - 10_000 };
-    const empty = { markets: [], lastAttemptAt: now - 60_000 };
-    expect(isDue(listed, now)).toBe(false);
-    expect(isDue(listed, now + 5_000)).toBe(true);
-    expect(isDue(empty, now)).toBe(false);
-    expect(isDue(empty, now + 60_000)).toBe(true);
-    expect(isDue(empty, now, true)).toBe(true);
-    expect(isDue(undefined, now)).toBe(true);
+  it('a listing is due only when the next window is unknown, and not before the wait is over', () => {
+    expect(isListingDue(undefined, now)).toBe(true);
+    // next window known: never due, however old the last listing
+    expect(isListingDue({ markets: [live, next], lastAttemptAt: now - 14 * 60_000 }, now)).toBe(false);
+    // …until that window opens and the one after it is unknown
+    expect(isListingDue({ markets: [live, next], lastAttemptAt: now }, now + 11 * 60_000)).toBe(true);
+    const noNext = { markets: [live], lastAttemptAt: now };
+    expect(isListingDue(noNext, now + 30_000)).toBe(false);
+    expect(isListingDue(noNext, now + RELIST_INTERVAL_MS)).toBe(true);
+    const empty = { markets: [], lastAttemptAt: now };
+    expect(isListingDue(empty, now + RELIST_INTERVAL_MS)).toBe(false);
+    expect(isListingDue(empty, now + EMPTY_INTERVAL_MS)).toBe(true);
+    // a window Kalshi stopped returning makes the series due although a next one is stored
+    expect(isListingDue({ markets: [live, next], lastAttemptAt: now - 61_000, missing: true }, now)).toBe(true);
   });
 
   it('turnover pass lands 2 s after each quarter hour', () => {
@@ -157,42 +159,153 @@ describe('series list', () => {
 
 describe('one pass', () => {
   const noSleep = async () => {};
+  const noWrite = async () => {};
+  const Q = 15 * 60_000;
+  const START = Date.parse('2026-12-28T14:01:00Z');
+  const iso = (ms) => new Date(ms).toISOString();
+  const http = (status, retryAfter) => Object.assign(new Error(`kalshi HTTP ${status}`), { status, retryAfter });
+  const win = (series, openMs, bid = '0.5000') => ({
+    ticker: `${series}-${openMs}`, event_ticker: `${series}-E${openMs}`, status: 'active',
+    open_time: iso(openMs), close_time: iso(openMs + Q), yes_bid_dollars: bid, yes_ask_dollars: '0.9000', expiration_value: '1',
+  });
+  // A Kalshi that lists live + next for every series, and prices any ticker asked for.
+  const kalshi = () => {
+    const k = { listings: [], priceCalls: [], bid: '0.6000' };
+    k.fetcher = async (s, { now: t }) => {
+      k.listings.push(s);
+      const o = Math.floor(t / Q) * Q;
+      return [win(s, o), win(s, o + Q)];
+    };
+    k.priceFetcher = async (tickers) => {
+      k.priceCalls.push(tickers);
+      return tickers.map((x) => { const at = x.lastIndexOf('-'); return win(x.slice(0, at), Number(x.slice(at + 1)), k.bid); });
+    };
+    return k;
+  };
+  // Listings are stamped with Date.now(), so the clock itself must move between passes.
+  const clock = () => vi.useFakeTimers({ toFake: ['Date'] });
+  const pass = (t, k, over = {}) => {
+    vi.setSystemTime(t);
+    return runFifteenMinBoardOnce({ now: t, fetcher: k.fetcher, priceFetcher: k.priceFetcher, writer: noWrite, sleep: noSleep, ...over });
+  };
+  const warm = async (k) => { for (let i = 0; i < 4; i++) await pass(START + i * 15_000, k); return START + 4 * 15_000; };
 
-  it('reads every due series and writes ONE row to fifteen-min-open/hero', async () => {
+  it('writes ONE row to fifteen-min-open/hero, whitelist fields only, and reaches all 30 series in four passes', async () => {
+    clock();
+    const k = kalshi();
     const writes = [];
-    const r = await runFifteenMinBoardOnce({
-      now,
-      fetcher: async (t) => (t === 'KXETH15M' ? [live] : []),
-      writer: async (slug, env, variants) => writes.push({ slug, env, variants }),
-      sleep: noSleep,
-    });
-    expect(r.written).toBe(true);
-    expect(r.attempted).toBe(30);
-    expect(writes).toHaveLength(1);
-    expect(writes[0].slug).toBe(SLUG);
-    expect(writes[0].variants).toEqual(['hero']);
-    expect(Object.keys(writes[0].env.data.series)).toHaveLength(30);
-    expect(JSON.stringify(writes[0].env)).not.toMatch(/expiration_value|settlement_value|"result"/);
+    for (let i = 0; i < 4; i++) await pass(START + i * 15_000, k, { writer: async (slug, env, variants) => writes.push({ slug, env, variants }) });
+    expect(writes).toHaveLength(4);
+    expect(writes[3].slug).toBe(SLUG);
+    expect(writes[3].variants).toEqual(['hero']);
+    expect(Object.keys(writes[3].env.data.series)).toHaveLength(30);
+    expect(new Set(k.listings).size).toBe(30);
+    expect(k.listings).toHaveLength(30);
+    expect(JSON.stringify(writes)).not.toMatch(/expiration_value|settlement_value|"result"|lastAttemptAt/);
+    // the row's shape is what the site reads: nothing added to an entry
+    expect(Object.keys(writes[3].env.data.series.KXBTC15M)).toEqual(['fetched_at', 'markets']);
   });
 
-  it('a 429 pauses the rest of the pass; unread series keep their entries', async () => {
+  it('once every window is known, a pass is ONE Kalshi call and every price in the row is new', async () => {
+    clock();
+    const k = kalshi();
+    const t = await warm(k);
+    k.listings.length = 0; k.priceCalls.length = 0; k.bid = '0.7300';
+    const r = await pass(t, k);
+    expect(r).toMatchObject({ written: true, attempted: 1, succeeded: 1 });
+    expect(k.listings).toEqual([]);
+    expect(k.priceCalls).toHaveLength(1);
+    expect(k.priceCalls[0]).toHaveLength(60); // live + next for 30 series
+    for (const e of Object.values(__test__.state.series)) {
+      expect(e.fetched_at).toBe(iso(t));
+      expect(e.markets.map((m) => m.yes_bid_dollars)).toEqual(['0.7300', '0.7300']);
+    }
+  });
+
+  it('turnover: the stored next window is priced on the first pass; listings spread, 8 a pass at most', async () => {
+    clock();
+    const k = kalshi();
+    await warm(k);
+    const open = Math.floor(START / Q) * Q + Q;
+    const perPass = [];
+    for (let i = 0; i < 5; i++) {
+      k.listings.length = 0;
+      await pass(open + 2_000 + i * 15_000, k);
+      perPass.push(k.listings.length);
+      for (const s of FIFTEEN_MIN_BOARD_SERIES) {
+        const e = __test__.state.series[s];
+        const m = e.markets.find((x) => x.ticker === `${s}-${open}`);
+        expect(m, `${s} pass ${i}`).toBeTruthy();
+        expect(e.fetched_at).toBe(iso(open + 2_000 + i * 15_000));
+      }
+    }
+    expect(perPass).toEqual([8, 8, 8, 6, 0]);
+    expect(MAX_LISTINGS_PER_PASS).toBe(8);
+  });
+
+  it('a failed price call keeps every old price and its time, and says so', async () => {
+    clock();
+    const k = kalshi();
+    const t = await warm(k);
+    const before = structuredClone(__test__.state.series.KXGOLD15M);
+    let env;
+    await pass(t, k, { priceFetcher: async () => { throw http(502); }, writer: async (_s, e) => { env = e; } });
+    expect(env.stale).toBe(true);
+    expect(env.data.series.KXGOLD15M).toEqual({ fetched_at: before.fetched_at, markets: before.markets, error: 'kalshi HTTP 502' });
+    // control: the next good call clears it
+    await pass(t + 15_000, k, { writer: async (_s, e) => { env = e; } });
+    expect(env.stale).toBe(false);
+  });
+
+  it('a 429 on the price call pauses the listings and the next pass, for its Retry-After', async () => {
+    clock();
+    const k = kalshi();
+    await pass(START, k); // 8 of 30 listed
+    k.listings.length = 0;
+    await pass(START + 15_000, k, { priceFetcher: async () => { throw http(429, '30'); } });
+    expect(k.listings).toEqual([]);
+    k.priceCalls.length = 0;
+    await pass(START + 30_000, k);
+    expect(k.priceCalls).toEqual([]);
+    await pass(START + 46_000, k);
+    expect(k.priceCalls).toHaveLength(1);
+  });
+
+  it('a 429 on a listing stops the pass and leaves the prices it already has clean', async () => {
+    clock();
+    const k = kalshi();
+    await warm(k);
+    const open = Math.floor(START / Q) * Q + Q;
     let calls = 0;
-    const r = await runFifteenMinBoardOnce({
-      now,
-      fetcher: async () => {
-        calls += 1;
-        const err = new Error('kalshi HTTP 429');
-        err.status = 429;
-        err.retryAfter = '30';
-        throw err;
-      },
-      writer: async () => {},
-      sleep: noSleep,
-    });
+    await pass(open + 2_000, k, { fetcher: async () => { calls += 1; throw http(429, '30'); } });
     // Up to 4 workers were already past the pause check; nothing after them runs.
     expect(calls).toBeLessThanOrEqual(4);
-    expect(r.attempted).toBe(calls);
-    expect(__test__.state.pausedUntil).toBeGreaterThan(Date.now());
+    expect(Object.values(__test__.state.series).some((e) => e.error)).toBe(false);
+    expect(__test__.state.lastListingError).toMatch(/429/);
+  });
+
+  it('a ticker Kalshi stops returning: the series keeps its old price with an error, then is listed again', async () => {
+    clock();
+    const k = kalshi();
+    const t = await warm(k);
+    const gone = (tickers) => k.priceFetcher(tickers.filter((x) => !x.startsWith('KXGOLD15M')));
+    await pass(t - 5_000, k, { priceFetcher: gone }); // before gold's own 60 s relist wait is over
+    expect(__test__.state.series.KXGOLD15M.error).toMatch(/missing from the price read/);
+    expect(__test__.state.series.KXSILVER15M.error).toBeUndefined();
+    k.listings.length = 0;
+    await pass(t + 60_000, k, { priceFetcher: gone });
+    expect(k.listings).toEqual(['KXGOLD15M']);
+    expect(__test__.state.series.KXGOLD15M.error).toBeUndefined();
+    expect(buildEnvelope(__test__.state.series, t).data.series.KXGOLD15M).not.toHaveProperty('missing');
+  });
+
+  it('openTickers leaves out closed windows; applyPrices drops them from the entry', () => {
+    const o = Math.floor(START / Q) * Q;
+    const st = { KXBTC15M: { fetched_at: iso(START), lastAttemptAt: START, markets: [win('KXBTC15M', o - Q), win('KXBTC15M', o)] } };
+    expect(openTickers(st, START)).toEqual([`KXBTC15M-${o}`]);
+    applyPrices(st, { ok: true, markets: [win('KXBTC15M', o, '0.8000')] }, START);
+    expect(st.KXBTC15M.markets).toHaveLength(1);
+    expect(st.KXBTC15M.markets[0].yes_bid_dollars).toBe('0.8000');
   });
 
   it('orderDue: never-attempted first, then oldest attempt; ties keep list order', () => {
@@ -200,45 +313,24 @@ describe('one pass', () => {
     expect(orderDue(['A', 'B', 'C', 'D', 'E'], st)).toEqual(['C', 'E', 'B', 'D', 'A']);
   });
 
-  it('a 429 budget shorter than the list still reaches every series (no starved tail)', async () => {
-    // Kalshi allows 13 reads, then answers 429 for the rest of the pass — the shape seen on
-    // 2026-12-28. Every listed series is due again each pass, as it is at the 15 s cadence.
-    const BUDGET = 13;
-    // Reads are stamped with Date.now(), so the clock itself must move: six passes inside one real
-    // millisecond all tie, and ties keep list order.
-    vi.useFakeTimers({ toFake: ['Date'] });
-    let t = Date.parse('2026-12-28T14:00:00Z');
-    for (let pass = 0; pass < 6; pass++) {
-      t += 15_000;
-      vi.setSystemTime(t);
+  it('a listing budget shorter than a pass still reaches every series (no starved tail)', async () => {
+    // Kalshi allows 5 listings, then answers 429 for the rest of the pass (the 2026-12-28 shape).
+    clock();
+    const k = kalshi();
+    for (let i = 0; i < 12; i++) {
       __test__.state.pausedUntil = 0;
       let used = 0;
-      await runFifteenMinBoardOnce({
-        now: t,
-        forceAll: true,
-        fetcher: async () => {
-          used += 1;
-          if (used > BUDGET) {
-            const err = new Error('kalshi HTTP 429');
-            err.status = 429;
-            err.retryAfter = '1';
-            throw err;
-          }
-          return [live];
-        },
-        writer: async () => {},
-        sleep: noSleep,
-      });
+      await pass(START + i * 15_000, k, { fetcher: async (s, o) => { used += 1; if (used > 5) throw http(429, '1'); return k.fetcher(s, o); } });
     }
-    const read = FIFTEEN_MIN_BOARD_SERIES.filter((s) => __test__.state.series[s]?.fetched_at != null);
-    expect(read).toHaveLength(FIFTEEN_MIN_BOARD_SERIES.length);
+    expect(FIFTEEN_MIN_BOARD_SERIES.filter((s) => __test__.state.series[s]?.fetched_at == null)).toEqual([]);
   });
 
-  it('a pass where nothing is due still writes (as_of advances)', async () => {
+  it('a pass where nothing is listed and nothing is due still writes (as_of advances)', async () => {
     const t0 = Date.now();
-    for (const t of FIFTEEN_MIN_BOARD_SERIES) __test__.state.series[t] = { fetched_at: new Date(t0).toISOString(), markets: [live], lastAttemptAt: t0 };
+    for (const t of FIFTEEN_MIN_BOARD_SERIES) __test__.state.series[t] = { fetched_at: iso(t0), markets: [], lastAttemptAt: t0 };
     let calls = 0;
-    const r = await runFifteenMinBoardOnce({ now: t0, fetcher: async () => { calls += 1; return []; }, writer: async () => {}, sleep: noSleep });
+    const count = async () => { calls += 1; return []; };
+    const r = await runFifteenMinBoardOnce({ now: t0, fetcher: count, priceFetcher: count, writer: noWrite, sleep: noSleep });
     expect(calls).toBe(0);
     expect(r.written).toBe(true);
   });

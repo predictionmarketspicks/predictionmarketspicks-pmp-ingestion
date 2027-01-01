@@ -7,7 +7,6 @@ import {
   publishedTierFor,
   pickAlertKey,
   findPickRow,
-  topEdgeFromPick,
   tierFromPick,
   settleTimeEt,
 } from '../src/delivery/alert-key.js';
@@ -57,41 +56,13 @@ describe('pick → alert', () => {
     expect(findPickRow([{ strike: 1 }], pick)).toBeNull();
   });
 
-  it('rebuilds a postable top edge from the pick alone', () => {
-    const t = topEdgeFromPick(pick);
-    expect(t.direction).toBe('BUY YES');
-    expect(t.strike).toBeCloseTo(86699.99);
-    expect(t.kalshi_yes).toBeCloseTo(0.265);
-    expect(t.prob_physical).toBeCloseTo(0.375);
-    expect(t.edge_pp).toBeCloseTo(0.11);
+  it('reads the published tier off the pick', () => {
     expect(tierFromPick(pick)).toBe('MODERATE');
   });
 
-  // Real shape: tool_picks row for gold-edge NO, 2026-11-05 (YES-basis price + prob).
-  it('keeps a NO pick on the YES basis, like the snapshot row it stands in for', () => {
-    const t = topEdgeFromPick({
-      pick_id: 'no-pick',
-      source_row_id: 'gold:KXGOLDD-26NOV0517:4114.00:2026-11-05',
-      predicted_side: 'NO',
-      predicted_prob: '0.1158',
-      market_price_at_pick: '0.2450',
-      edge_pp: '-12.9200',
-      confidence_tier: 2,
-      regime_tags: { strike: 4114 },
-    });
-    expect(t.direction).toBe('BUY NO');
-    expect(t.strike).toBeCloseTo(4114);
-    expect(t.kalshi_yes).toBeCloseTo(0.245); // not 0.755
-    expect(t.prob_physical).toBeCloseTo(0.1158); // not 0.8842
-    expect(t.options_prob).toBeCloseTo(0.1158);
-    expect(t.edge_pp).toBeCloseTo(-0.1292);
-    // Same basis as a commodity_edge_signals row: NO cost = 1 - kalshi_yes.
-    expect(1 - t.kalshi_yes).toBeCloseTo(0.755);
-  });
-
   it('falls back to the strike in source_row_id', () => {
-    const t = topEdgeFromPick({ ...pick, regime_tags: null });
-    expect(t.strike).toBeCloseTo(86699.99);
+    const rows = [{ strike: 86699.99 }];
+    expect(findPickRow(rows, { ...pick, regime_tags: null })).toBe(rows[0]);
   });
 });
 
@@ -113,10 +84,10 @@ describe('Discord footer settle time', () => {
       spotPrice: 86500,
       generatedAt: '2026-09-22T17:05:00Z',
     };
-    const t = topEdgeFromPick({
-      predicted_side: 'YES', predicted_prob: 0.37, market_price_at_pick: 0.27, edge_pp: 10,
-      regime_tags: { strike: 86699.99 },
-    });
+    const t = {
+      direction: 'BUY YES', strike: 86699.99, kalshi_yes: 0.27, prob_physical: 0.37, options_prob: 0.37,
+      model_version: 'v2_physical', edge_pp: 0.1, fused_edge_pp: 0.1, rationale: '',
+    };
     // Bitcoin uses the Why layout (2026-11-13): time-to-settle moved into the Why
     // block; the footer carries the settle time + the one disclaimer clause.
     const footer = buildCommodityEmbed(meta, t).embeds[0].footer.text;

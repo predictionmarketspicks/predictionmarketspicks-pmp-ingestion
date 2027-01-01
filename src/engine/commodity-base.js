@@ -675,6 +675,16 @@ export function resolveTwapMu({ muRaw, muClamped = null, scale = BTC_MU_SCALE, c
   return Math.max(-capAnnual, Math.min(capAnnual, scaled));
 }
 
+// The reader-facing sentence on a BUY row. One builder, because repriceBuyRow has to swap it
+// for the same sentence at a new price.
+function buySentence(config, { strike, prob, kalshiProb, dirYes }) {
+  return (
+    `Model implies ${(prob * 100).toFixed(0)}% chance ${config.commodity} above $${Number(strike).toFixed(2)}, ` +
+    `market prices it at ${(kalshiProb * 100).toFixed(0)}%. ` +
+    `${dirYes ? 'YES' : 'NO'} is underpriced by ${Math.abs((prob - kalshiProb) * 100).toFixed(1)}pp.`
+  );
+}
+
 // Returns { meta, rows } shaped for the supabase writer. Returns null if any
 // upstream feed has no data yet (cold-start race) or a fail-open guard fires.
 // `afterHours` (site handoff OIL_EIA_LANE_AND_BITCOIN_AFTER_HOURS_2026-12-09 B1): bitcoin's price-action read outside
@@ -1132,6 +1142,9 @@ export async function computeSnapshot(config, event, { now = new Date(), afterHo
   // Loop v2: strike → { rules: [rule ids], hot_pot } for every row a rule touched; the
   // minted pick's regime_tags carries it (index.js postMintedPick). Not an upsert column.
   const ruleTags = {};
+  // What the publish-time re-read needs per strike and the row does not carry (mint-guard.js
+  // recheckMint): { ticker, implausibleCeiling, lifted }. Not an upsert column.
+  const mintInputs = {};
   // A2 / EDGE_TOOLS U1 (2026-12-18): rows a downgrade rule took out of the mint (MODERATE/STRONG → below),
   // keyed by strike. Graded off the record in commodity_longshot_shadow (reason 'rule_downgrade') so a
   // "WATCH, still published and graded" rule never silently drops the pick from every ledger.
@@ -1538,10 +1551,7 @@ export async function computeSnapshot(config, event, { now = new Date(), afterHo
       if (buyOk) {
         direction = dirYes ? 'BUY YES' : 'BUY NO';
         preGate = { dirYes, mag };
-        const modelPct = (chosenProb * 100).toFixed(0);
-        const kpPct = (kalshiProb * 100).toFixed(0);
-        const edgePct = Math.abs(chosenEdge * 100).toFixed(1);
-        rationale = `Model implies ${modelPct}% chance ${config.commodity} above $${kSpot.toFixed(2)}, market prices it at ${kpPct}%. ${dirYes ? 'YES' : 'NO'} is underpriced by ${edgePct}pp.`;
+        rationale = buySentence(config, { strike: kSpot, prob: chosenProb, kalshiProb, dirYes });
         if (mag >= 0.15 && (kalshiView === 'live' || kalshiView === 'tight_book')) confidence = 'high';
         else if (
           mag >= 0.1 &&
@@ -1798,6 +1808,7 @@ export async function computeSnapshot(config, event, { now = new Date(), afterHo
       ruleTags[String(kSpot)] = { rules: ruleVerdict.ruleIds, hot_pot: ruleHotPot };
     }
 
+    mintInputs[String(kSpot)] = { ticker: market.ticker, implausibleCeiling, lifted: liftedStrikes.has(String(kSpot)) };
     rows.push({
       snapshot_at: now.toISOString(),
       kalshi_quoted_at: kalshiQuotedAtIso,
@@ -1977,15 +1988,6 @@ export async function computeSnapshot(config, event, { now = new Date(), afterHo
   stampEntryRange(ivCapped, config);
 
   const filteredRows = ivCapped;
-  // V2 cutover: meta.topEdge reads from fused_edge_pp (= V2 when useV2Cutover
-  // is on, = V1 when off or when V2 fell back). Discord routing keys off
-  // meta.topTier, which in turn keys off this; we want the active edge.
-  const actionable = filteredRows.filter((r) => r.fused_edge_pp != null && (r.direction === 'BUY YES' || r.direction === 'BUY NO'));
-  let topEdge = null;
-  if (actionable.length > 0) {
-    topEdge = actionable.reduce((best, cur) => (Math.abs(cur.fused_edge_pp) > Math.abs(best.fused_edge_pp) ? cur : best));
-  }
-
   // Dealer gamma — uses the same ETF chain + spot + T already in scope. UNIQUE
   // (commodity, snapshot_date) on commodity_gamma_snapshots means intraday
   // ticks update the same row; tomorrow gets a new one.
@@ -1997,11 +1999,7 @@ export async function computeSnapshot(config, event, { now = new Date(), afterHo
     dividendYield: config.dividendYield ?? DIVIDEND_YIELD,
   });
 
-  // FRED divergence demotes meta.topTier the same way per-row tiers were
-  // demoted, so Discord routing + downstream consumers see the suppressed
-  // confidence rather than the raw edge_pp tier.
-  const rawTopTier = topEdge ? fusedTier(Math.abs(topEdge.fused_edge_pp)) : 'NO_EDGE';
-  const finalTopTier = divergenceWarning ? downgradeFusedTier(rawTopTier) : rawTopTier;
+  const { topEdge, topTier, topTierInt } = topOf(filteredRows, divergenceWarning);
 
   return {
     meta: {
@@ -2025,8 +2023,8 @@ export async function computeSnapshot(config, event, { now = new Date(), afterHo
       spotPublishTimeMs: Number.isFinite(spot.publishTimeMs) ? spot.publishTimeMs : null,
       spotAgeS: spotAgeMs != null ? Math.round(spotAgeMs / 1000) : null,
       topEdge,
-      topTier: finalTopTier,
-      topTierInt: confidenceTierInt(finalTopTier),
+      topTier,
+      topTierInt,
       spotLabel: config.spotLabel,
       // What a PUBLIC surface prints next to spotLabel (Discord embed, /health, the
       // alerts ledger). NEVER spotPrice for these two:
@@ -2081,6 +2079,8 @@ export async function computeSnapshot(config, event, { now = new Date(), afterHo
     rows: filteredRows,
     // Loop v2 rule tags per strike (see ruleTags above); {} when no rule matched.
     ruleTags,
+    // Per-strike inputs for the publish-time re-read (mint-guard.js recheckMint).
+    mintInputs,
     // Off-record NO-side shadow rows for commodity_longshot_shadow (reason
     // 'no_side'); [] unless config.noSideShadow. Written by index.js, never
     // upserted into commodity_edge_signals, so the mint can't see them.
@@ -2088,6 +2088,161 @@ export async function computeSnapshot(config, event, { now = new Date(), afterHo
     // A2: rows a downgrade rule took out of the mint, graded off the record (reason 'rule_downgrade').
     ruleDowngradeShadow,
   };
+}
+
+/**
+ * The snapshot's headline edge and its tier. V2 cutover: reads fused_edge_pp (= V2 when
+ * useV2Cutover is on, = V1 when off or when V2 fell back), because Discord routing keys off
+ * meta.topTier. Divergence demotes the tier the same way the per-row tiers were demoted.
+ */
+export function topOf(rows, divergenceWarning) {
+  const actionable = rows.filter((r) => r.fused_edge_pp != null && (r.direction === 'BUY YES' || r.direction === 'BUY NO'));
+  const topEdge = actionable.length > 0
+    ? actionable.reduce((best, cur) => (Math.abs(cur.fused_edge_pp) > Math.abs(best.fused_edge_pp) ? cur : best))
+    : null;
+  const raw = topEdge ? fusedTier(Math.abs(topEdge.fused_edge_pp)) : 'NO_EDGE';
+  const topTier = divergenceWarning ? downgradeFusedTier(raw) : raw;
+  return { topEdge, topTier, topTierInt: confidenceTierInt(topTier) };
+}
+
+/** P(YES) that drove a row's direction: calibrated when the map governs, physical under V2, else risk-neutral. */
+export function decidingProb(r, config) {
+  if (isCalibrationActive(config.commodity) && r.calibrated_prob != null) return r.calibrated_prob;
+  return String(r.model_version ?? '').startsWith('v2_physical') && r.prob_physical != null
+    ? r.prob_physical
+    : r.options_prob;
+}
+
+const TIER_RANK = { NO_EDGE: 0, SPECULATIVE: 1, MODERATE: 2, STRONG: 3 };
+const cents = (p) => (p == null ? '-' : String(Math.round(p * 1000) / 10));
+
+/**
+ * Re-price ONE published-to-be BUY row, in place, at a Kalshi book read just now
+ * (EDGE_STALE_KALSHI_PRICE Q2). The model probability, the fee function and every floor are
+ * the ones computeSnapshot used; only the price is new. It can narrow, never widen: the side
+ * cannot flip and the tier cannot rise.
+ *
+ * Returns null when the row still stands as a play, else a short reason. A row that fails is
+ * left as PASS at the NEW price (or as the entry-floor WATCH, when that is the floor it hit).
+ * `inputs` = snap.mintInputs[strike]; `ruleIds` = the rules that already touched the row.
+ */
+export function repriceBuyRow(r, fresh, fetchedAtMs, config, { inputs = {}, ruleIds = [], afterHours = false } = {}) {
+  const dirYes = r.direction === 'BUY YES';
+  const stamp = () => {
+    r.kalshi_quoted_at = new Date(fetchedAtMs).toISOString();
+    r.quote_age_seconds = Math.max(0, Math.round((Date.parse(r.snapshot_at) - fetchedAtMs) / 1000));
+  };
+  const kalshiProb = kalshiYesImpliedProb(fresh);
+  if (kalshiProb != null && fresh.yesBid === r.kalshi_yes_bid && fresh.yesAsk === r.kalshi_yes_ask && kalshiProb === r.kalshi_yes) {
+    stamp();
+    return null; // same price: the row stands exactly as computed
+  }
+  if (kalshiProb == null || !(fresh.yesBid > 0) || !(fresh.yesAsk > 0)) {
+    r.kalshi_yes_bid = fresh.yesBid;
+    r.kalshi_yes_ask = fresh.yesAsk;
+    return failMint(r, 'no two-sided Kalshi book', 'hard_suppress');
+  }
+
+  const prob = Number(decidingProb(r, config));
+  const edge = prob - kalshiProb;
+  const oldSentence = buySentence(config, { strike: r.strike, prob, kalshiProb: r.kalshi_yes, dirYes });
+  const newSentence = buySentence(config, { strike: r.strike, prob, kalshiProb, dirYes });
+  stamp();
+  r.kalshi_yes = kalshiProb;
+  r.kalshi_yes_bid = fresh.yesBid;
+  r.kalshi_yes_ask = fresh.yesAsk;
+  r.kalshi_volume_24h = Math.round(fresh.volume24h ?? 0);
+  r.kalshi_open_int = Math.round(fresh.openInterest ?? 0);
+  r.edge_pp = r.options_prob == null ? null : r.options_prob - kalshiProb;
+  r.physical_edge_pp = r.prob_physical == null ? null : r.prob_physical - kalshiProb;
+  r.fused_edge_pp = edge;
+  r.net_edge_pp = null;
+
+  // Not `<`: a NaN edge has to fail too.
+  if (!(Math.abs(edge) >= MIN_EDGE_PP)) return failMint(r, `gross edge ${(edge * 100).toFixed(1)}pp`, 'edge_under_5pp');
+  if (edge > 0 !== dirYes) return failMint(r, 'the edge changed sides', dirYes ? 'yes_net_below_floor' : 'no_net_below_floor');
+  if (inputs.implausibleCeiling != null && Math.abs(edge) > inputs.implausibleCeiling) {
+    return failMint(r, `gross edge ${(edge * 100).toFixed(1)}pp is over the plausible ceiling`, 'implausible_ceiling');
+  }
+  const gate = passesLiquidityGate(fresh);
+  if (!gate.ok && Math.abs(edge) > THIN_BOOK_EDGE_CEILING) return failMint(r, gate.reason, 'hard_suppress');
+
+  const tier = TIER_RANK[fusedTier(Math.abs(edge))] < (TIER_RANK[r.fused_confidence] ?? 0) ? fusedTier(Math.abs(edge)) : r.fused_confidence;
+  const verdict = applyEngineRules(ruleContext({
+    commodity: afterHours ? `${config.commodity}-afterhours` : config.commodity,
+    now: new Date(r.snapshot_at),
+    // A lifted row was a PASS when its rule matched (see SOFT_SIDE_GATE_REASONS).
+    direction: inputs.lifted ? 'PASS' : r.direction,
+    kalshiYes: kalshiProb,
+    chosenEdge: edge,
+    fusedTier: tier,
+    minutesToClose: (Date.parse(r.event_close_at) - Date.parse(r.snapshot_at)) / 60000,
+  }));
+  const newRule = verdict.ruleIds.some((id) => !ruleIds.includes(id));
+  if (verdict.suppress || (verdict.downgrade && newRule)) return failMint(r, 'an engine rule blocks this price', 'fused_no_edge');
+
+  if (inputs.lifted) {
+    // This row never cleared the side gate: a rule lifted it. Its floor is that rule.
+    if (!verdict.liftSideGate) return failMint(r, 'the rule that lifted it does not match this price', dirYes ? 'yes_net_below_floor' : 'no_net_below_floor');
+  } else if (config.postSpreadGate === true) {
+    const { minEdgeYes, longshot } = resolveYesFloor({
+      yesAsk: fresh.yesAsk,
+      enabled: config.yesFavoriteEnabled ?? true,
+      favPrice: config.yesFavoritePrice ?? YES_FAVORITE_PRICE,
+      favFloor: config.minEdgePpYesFavorite ?? MIN_EDGE_PP_YES_FAVORITE,
+      midFloor: MIN_EDGE_PP,
+      longshotMin: YES_LONGSHOT_PRICE_MIN,
+    });
+    const minEdgeNo = config.minEdgePpNoSide ?? MIN_EDGE_PP_NO;
+    const g = postSpreadSideGate({
+      chosenProb: prob,
+      yesBid: fresh.yesBid,
+      yesAsk: fresh.yesAsk,
+      minEdgeYes,
+      minEdgeNo,
+      noSideEnabled: config.noSideEnabled ?? true,
+      chargeFees: config.chargeFees === true,
+    });
+    if (dirYes && longshot) return failMint(r, 'YES under the longshot price', 'yes_longshot');
+    if (!g.pass || g.dirYes !== dirYes) {
+      const net = dirYes ? g.yesNet : g.noNet;
+      return failMint(
+        r,
+        `net edge ${(net * 100).toFixed(1)}pp, floor ${((dirYes ? minEdgeYes : minEdgeNo) * 100).toFixed(0)}pp`,
+        dirYes ? 'yes_net_below_floor' : 'no_net_below_floor',
+      );
+    }
+    r.net_edge_pp = g.netEdge;
+  }
+
+  r.fused_confidence = tier;
+  if (r.net_edge_pp != null) {
+    if (r.confidence === 'high' && r.net_edge_pp < 0.15) r.confidence = 'medium';
+    if (r.confidence === 'medium' && r.net_edge_pp < 0.1) r.confidence = 'low';
+  }
+  const text = r.rationale ?? '';
+  r.rationale = text.includes(oldSentence)
+    ? text.replace(oldSentence, () => newSentence)
+    : `${text} (read again at publish: market ${(kalshiProb * 100).toFixed(0)}%)`.trim();
+  applyEntryFloor([r]);
+  if (r.direction === 'PASS') {
+    delete r.max_entry_cents;
+    delete r.min_entry_cents;
+    return 'under the entry floor';
+  }
+  return null;
+}
+
+/** Turn a BUY row into a PASS because the publish-time re-read refused it. Returns the reason. */
+export function failMint(r, reason, passReason = 'fused_no_edge') {
+  r.direction = 'PASS';
+  r.confidence = 'skip';
+  r.fused_confidence = 'NO_EDGE';
+  r.pass_reason = passReason;
+  delete r.max_entry_cents;
+  delete r.min_entry_cents;
+  r.rationale = `Not a play: Kalshi read again before publishing (${cents(r.kalshi_yes_bid)}/${cents(r.kalshi_yes_ask)}¢), ${reason}.`;
+  return reason;
 }
 
 export const __test__ = {
@@ -2230,18 +2385,11 @@ export function selectNoSideShadow(candidates, rows, o = NO_SIDE_SHADOW) {
  * Keys are ADDED only on BUY rows, so a PASS row's shape is unchanged.
  */
 export function stampEntryRange(rows, config) {
-  const calActive = isCalibrationActive(config.commodity);
   for (const r of rows) {
     if (r.direction !== 'BUY YES' && r.direction !== 'BUY NO') continue;
-    const probYes =
-      calActive && r.calibrated_prob != null
-        ? r.calibrated_prob
-        : String(r.model_version ?? '').startsWith('v2_physical') && r.prob_physical != null
-          ? r.prob_physical
-          : r.options_prob;
     const range = commodityEntryRange(config, {
       side: r.direction === 'BUY YES' ? 'YES' : 'NO',
-      probYes,
+      probYes: decidingProb(r, config),
       feeFraction,
     });
     if (!range) continue;

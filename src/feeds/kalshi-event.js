@@ -15,7 +15,12 @@ async function getJson(url, timeoutMs = 8000) {
     headers: { Accept: 'application/json', 'User-Agent': 'pmp-ingestion/0.1' },
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (!res.ok) throw new Error(`kalshi ${res.status} ${url}`);
+  if (!res.ok) {
+    const err = new Error(`kalshi ${res.status} ${url}`);
+    err.status = res.status;
+    err.retryAfter = res.headers.get('retry-after');
+    throw err;
+  }
   return res.json();
 }
 
@@ -168,4 +173,30 @@ export async function refetchEventMarkets(eventTicker) {
   const nested = Array.isArray(summary?.event?.markets) ? summary.event.markets : [];
   const markets = nested.filter((m) => m && m.ticker).map(shapeMarket);
   return { markets, fetchedAtMs };
+}
+
+/**
+ * Many markets in ONE call: `/markets?tickers=A,B,C`. Returns Kalshi's raw market objects, in
+ * no promised order; an unknown or already-closed ticker is simply absent. Checked 2027-01-01:
+ * 121 tickers from different series came back in one page, with every price field the
+ * single-market read carries.
+ *
+ * ⛔ min_close_ts is not decoration. Kalshi's CDN serves this path with max-age=15, so an
+ * identical URL can return a price up to 15 s old (seen: "Hit from cloudfront", age 8). A
+ * timestamp in the URL makes each second's read its own, and it drops closed markets.
+ */
+export async function fetchMarketsByTicker(tickers, { nowMs = Date.now(), timeoutMs = 8000 } = {}) {
+  if (!tickers?.length) return [];
+  const json = await getJson(
+    `${KALSHI_API_BASE}/markets?tickers=${tickers.map(encodeURIComponent).join(',')}` +
+      `&min_close_ts=${Math.floor(nowMs / 1000)}&limit=1000`,
+    timeoutMs,
+  );
+  return Array.isArray(json?.markets) ? json.markets : [];
+}
+
+/** The same read in the engine's market shape: { byTicker: Map, fetchedAtMs }. Throws when Kalshi does. */
+export async function fetchFreshMarkets(tickers) {
+  const markets = await fetchMarketsByTicker(tickers);
+  return { byTicker: new Map(markets.map((m) => [m.ticker, shapeMarket(m)])), fetchedAtMs: Date.now() };
 }

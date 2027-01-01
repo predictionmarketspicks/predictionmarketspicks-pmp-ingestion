@@ -43,7 +43,7 @@ import { refreshCalibrationMaps, calibrationStatus } from './engine/calibration.
 import { refreshEngineRules, engineRulesStatus } from './engine/engine-rules.js';
 import { startLiqOddsFeeds, startLiqOddsCalibrationRefresh, startChainLateAlarm, handleLiqOdds, liqOddsStatus } from './engine/liq-odds-service.js';
 import { startLiqOddsSampler } from './engine/liq-odds-sampler.js';
-import { applyOilMintGuard } from './engine/mint-guard.js';
+import { applyOilMintGuard, recheckMint, recheckAlert } from './engine/mint-guard.js';
 import { EXPIRATION_BURST_WINDOW_MS, BTC_STRIKE_COUNT_WARN } from './engine/thresholds.js';
 import {
   upsertCommodityEdgeRows,
@@ -64,8 +64,6 @@ import {
   commodityAlertKey,
   publishedTierFor,
   pickAlertKey,
-  findPickRow,
-  topEdgeFromPick,
   tierFromPick,
 } from './delivery/alert-key.js';
 import { revalidateCommodityEdge } from './delivery/revalidate.js';
@@ -358,22 +356,20 @@ async function postMintedPick(config, snap) {
     const key = pickAlertKey(c, pick.pick_id);
     const already = await filterAlreadyPostedKeys([key], { hoursWindow: 24 });
     if (already.has(key)) return;
-    const row = findPickRow(snap.rows, pick);
-    let topEdge = row ?? topEdgeFromPick(pick);
+    // Only a price read from Kalshi this pass may go out (EDGE_STALE_KALSHI_PRICE Q2).
+    const row = await recheckAlert(config, snap, pick);
+    if (!row) return;
+    let topEdge = row;
     // The alert carries the PICK's range (stamped at mint), not this tick's.
-    if (topEdge && pick.max_entry_cents != null) {
+    if (pick.max_entry_cents != null) {
       topEdge = { ...topEdge, max_entry_cents: pick.max_entry_cents, min_entry_cents: pick.min_entry_cents ?? null };
-    }
-    if (!topEdge) {
-      console.warn(`[${c}] pick ${pick.pick_id} has no strike — alert skipped`);
-      return;
     }
     // Loop v2 register: the rules that touched this strike ride on the pick
     // (regime_tags.rules / hot_pot). Written once; a hot pot also changes the alert.
-    const tags = row ? snap.ruleTags?.[String(row.strike)] ?? null : null;
+    const tags = snap.ruleTags?.[String(row.strike)] ?? null;
     if (tags) await tagMintedPick(pick, tags);
     const hotPot = tags?.hot_pot ?? pick.regime_tags?.hot_pot ?? null;
-    const topTier = row?.fused_confidence && row.fused_confidence !== 'NO_EDGE'
+    const topTier = row.fused_confidence && row.fused_confidence !== 'NO_EDGE'
       ? row.fused_confidence
       : tierFromPick(pick);
     const metaForPick = { ...snap.meta, topEdge, topTier, hotPot };
@@ -578,6 +574,11 @@ async function runSnapshotOnceInner(state) {
     if (mintGuard.blocked) {
       console.log(`[${config.commodity}] mint guard: ${mintGuard.blocked} — ${mintGuard.demoted} BUY row(s) held as PASS`);
     }
+
+    // Look again before publishing (EDGE_STALE_KALSHI_PRICE Q2; engine/mint-guard.js). Every row the
+    // trigger could mint is read from Kalshi once more and re-priced; a row that no longer clears
+    // goes to the upsert as PASS, so there is no pick and no alert. Must stay ABOVE the upsert.
+    await recheckMint(config, snap);
 
     // ⛔ INSIDE THE NEAR-EXPIRY WINDOW, DO NOT UPSERT THE PRIMARY TABLE.
     //

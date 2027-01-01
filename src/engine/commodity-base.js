@@ -54,7 +54,6 @@ import {
   BTC_MIN_SECONDS_TO_CLOSE,
   keepStrike,
 } from './thresholds.js';
-import { getQuote } from '../feeds/kalshi.js';
 import { getChain, fetchPrevClose } from '../feeds/options-provider.js';
 import { getPrice } from '../feeds/pyth.js';
 // Public price for metals alerts/health = Kalshi's locked 15-minute reference, never
@@ -407,11 +406,11 @@ function kalshiYesImpliedProb(market) {
 // V2 Phase 2 liquidity gate. Returns { ok, reason } — `ok=true` means the
 // market is liquid enough that an actionable confidence is trustworthy.
 // Failures are recorded so the rationale can name the specific gate that
-// tripped. Null quote age passes (cold-start before any live WS frame has
-// landed); engine cannot tell the difference between "fresh REST seed" and
-// "stale WS quote that happens to still match the REST snapshot". Aligns with
-// applyTickerMsg behaviour where seedFromMarket stamps ts_ms = Date.now().
-function passesLiquidityGate(market) {
+// tripped. market.quoteTsMs is the fetch time of the book being priced
+// (computeSnapshot sets it from kalshiQuotedAtMs); null passes, because the
+// 90-second kalshi_stale guard is the one that owns an old book. nowMs is the
+// snapshot's own clock.
+function passesLiquidityGate(market, nowMs = Date.now()) {
   if (!market) return { ok: false, reason: 'no_market' };
   const vol = market.volume24h ?? 0;
   if (vol < MIN_VOL_FOR_LIVE_PRICE) {
@@ -430,11 +429,10 @@ function passesLiquidityGate(market) {
       };
     }
   }
-  // quoteTsMs surfaced in mergeLiveQuote (V2 Phase 1). Null = no live frame yet
-  // → fail open. Stale frame (>30min) → demote.
+  // Null = fetch time unknown → fail open. Older than 30 min → demote.
   const quoteTsMs = market.quoteTsMs;
   if (quoteTsMs != null) {
-    const ageSec = Math.max(0, Math.round((Date.now() - quoteTsMs) / 1000));
+    const ageSec = Math.max(0, Math.round((nowMs - quoteTsMs) / 1000));
     if (ageSec > MAX_QUOTE_AGE_SEC) {
       return { ok: false, reason: `quote ${ageSec}s stale (> ${MAX_QUOTE_AGE_SEC}s)` };
     }
@@ -558,23 +556,6 @@ function buildIvSmile(contracts, etfSpot) {
   }
 
   return { atmIv, ivAt };
-}
-
-function mergeLiveQuote(market) {
-  const live = getQuote(market.ticker);
-  if (!live) return market;
-  return {
-    ...market,
-    yesBid: live.yesBid ?? market.yesBid,
-    yesAsk: live.yesAsk ?? market.yesAsk,
-    lastPrice: live.price ?? market.lastPrice,
-    volume24h: market.volume24h,
-    openInterest: live.openInt ?? market.openInterest,
-    // V2 Phase 1: surface the WS frame's ts (ms epoch) for quote_age_seconds.
-    // applyTickerMsg in src/feeds/kalshi.js stores it as `ts` on the cached
-    // entry. Cold-start REST seed sets ts = Date.now() in seedFromMarket.
-    quoteTsMs: live.ts ?? null,
-  };
 }
 
 // ---------- public API ----------
@@ -1068,11 +1049,14 @@ export async function computeSnapshot(config, event, { now = new Date(), afterHo
   // event.markets was captured at discovery and the event-refresh timer only
   // re-pulls every 30 min — for hourly KXBTCD that book could be ~1h stale
   // while spot + the IBIT chain ran live every snapshot, surfacing any BTC move
-  // since discovery as a phantom edge. The Kalshi WS overlay was meant to keep
-  // it fresh but only ~12% of bitcoin strikes ever get a live frame. Re-pull
-  // the whole book in one with_nested_markets call here, in the same pass as
-  // spot, and stamp kalshi_quoted_at. The WS overlay (mergeLiveQuote) still
-  // applies on top; this guarantees the REST base is current, not hours old.
+  // since discovery as a phantom edge. Re-pull the whole book in one
+  // with_nested_markets call here, in the same pass as spot, and stamp
+  // kalshi_quoted_at.
+  // ⛔ THIS BOOK IS THE PRICE. Never lay the websocket's cached quote over it:
+  // until 2026-12-31 that overlay had no age check, so when the socket fell
+  // behind, a fresh price was replaced by one minutes old while kalshi_quoted_at
+  // kept the fresh time, and gold/silver/oil published edges nobody could get
+  // (site handoff EDGE_STALE_KALSHI_PRICE_AND_WEEKLY_CHECK_2026-12-31 Q1).
   // On refetch failure we fall back to the discovery markets and let the
   // staleness guard below flag them via event.fetchedAtMs.
   let snapshotMarkets = event.markets;
@@ -1157,7 +1141,9 @@ export async function computeSnapshot(config, event, { now = new Date(), afterHo
   const liftedStrikes = new Map();
   for (const rawMarket of snapshotMarkets) {
     if (rawMarket.floorStrike == null) continue;
-    const market = mergeLiveQuote(rawMarket);
+    // quoteTsMs = when the book being priced was fetched, so the liquidity gate and
+    // quote_age_seconds both speak about the price actually used.
+    const market = { ...rawMarket, quoteTsMs: kalshiQuotedAtMs };
     const kSpot = market.floorStrike;
     const kEtf = afterHours ? null : kSpot * ratio;
     const ivResult = afterHours ? null : smile.ivAt(kEtf);
@@ -1378,9 +1364,8 @@ export async function computeSnapshot(config, event, { now = new Date(), afterHo
         : edge;
     const chosenProb = calGoverns ? calibratedProb : v2Available ? probPhysical : optProb;
 
-    // Quote age — Kalshi WS frames carry a `ts` (ms epoch) on the merged
-    // market object via mergeLiveQuote / kalshi.js applyTickerMsg. Falls
-    // back to null when only the REST seed is present (no live frame yet).
+    // Quote age: how old the priced Kalshi book was at this snapshot. ~0 after a
+    // good re-pull; the discovery book's real age when the re-pull failed.
     const quoteTsMs = market.quoteTsMs ?? null;
     const quoteAgeSeconds =
       quoteTsMs != null ? Math.max(0, Math.round((now.getTime() - quoteTsMs) / 1000)) : null;
@@ -1583,7 +1568,7 @@ export async function computeSnapshot(config, event, { now = new Date(), afterHo
         // Source-of-truth check that catches the 26 silver alerts that shipped
         // on kalshi_volume_24h=0 in May 2026 — the legacy kalshiView=tight_book
         // path didn't enforce a min-volume floor.
-        const gate = passesLiquidityGate(market);
+        const gate = passesLiquidityGate(market, now.getTime());
         if ((confidence === 'high' || confidence === 'medium') && !gate.ok) {
           confidence = 'low';
           rationale += ` (caveat: liquidity gate failed — ${gate.reason})`;
